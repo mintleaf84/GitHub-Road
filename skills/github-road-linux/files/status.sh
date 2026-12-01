@@ -79,6 +79,23 @@ case "$ENS_OUT" in
         ;;
 esac
 
+# 两档节奏（github-road-daemon.sh 的设计）：INTERVAL 是**便宜复核**的周期，完整择优每
+# FULL_EVERY 个 tick 一次。周期从 ensure-running 的输出取（它就是从 lock 读的），
+# full_every 只有 daemon 自己知道 -> 直接读 lock 的第 4 字段（旧版本只有 3 个字段，
+# 读不到就如实说「旧版本」，不猜一个数）。
+# 这里只**显示**完整择优的节奏，不参与判旧：判旧用的是便宜复核的周期（每个 tick 都会
+# 重写 pin 文件，所以 pin 年龄的正确上界就是「便宜周期 + 一轮耗时」，与完整周期无关）。
+#SRC: 「真实一轮还要加上探测耗时」不是修辞：本机日志 2026-12-01 同一 daemon 的四轮完整
+#      择优 run wall = 222s / 253s / 268s / 353s（97 个候选），便宜复核一轮 = 97s
+#      （28 个候选）。所以名义周期 1800s 的实际节奏是 1800s + 一轮耗时，显示时必须说明。
+FULL_EVERY=""
+if [ -f "$LOCK" ]; then
+    FULL_EVERY="$(awk 'NR==1 { print $4 }' "$LOCK" 2>/dev/null)"
+    case "$FULL_EVERY" in ''|*[!0-9]*) FULL_EVERY="" ;; esac
+fi
+FULL_PERIOD=""
+[ -n "$FULL_EVERY" ] && FULL_PERIOD=$(( INTERVAL * FULL_EVERY ))   # s，名义值：真实值还要加上一轮耗时
+
 # 日志里最后一条 [daemon] alive 心跳（daemon 每轮都会写 t=<epoch>）。
 heartbeat_line() { grep -a '\[daemon\] alive' "$LOG_FILE" 2>/dev/null | tail -n 1; }
 
@@ -111,7 +128,12 @@ daemon_age() {   # 全局: DAEMON_AGE DAEMON_AGE_SRC
 say '[scheduler] ---'
 if [ -n "$DAEMON_PID" ]; then
     daemon_age
-    say "[scheduler] OK daemon pid=$DAEMON_PID age=${DAEMON_AGE:-unknown}s(age-src=${DAEMON_AGE_SRC}) interval=${INTERVAL}s"
+    say "[scheduler] OK daemon pid=$DAEMON_PID age=${DAEMON_AGE:-unknown}s(age-src=${DAEMON_AGE_SRC}) interval=${INTERVAL}s(revalidate tick)"
+    if [ -n "$FULL_PERIOD" ]; then
+        say "[scheduler]   full selection every ${FULL_EVERY} ticks ~= ${FULL_PERIOD}s（名义值；真实一轮还要加上探测耗时，见本机日志的 run wall）"
+    else
+        say "[scheduler]   (lock 里没有 full_every 字段 = 这个 daemon 跑的是旧版本，没有两档节奏)"
+    fi
     if [ -f "$LOG_FILE" ]; then
         hb="$(heartbeat_line)"
         if [ -n "$hb" ]; then

@@ -82,7 +82,8 @@ bash install.sh --no-select  # 跳过初始择优，交给 daemon / 之后的 fi
 - **深度**：每台主机最多写 3 个 IP，好的在前——失败转移靠这个深度。
 - **第二输出**：`http.curloptResolve`（`GITHUB_ROAD_GIT_RESOLVE=0` 可关）；写了什么记在 `~/.hermes/github-road-git-resolve.list`，卸载据此撤销。
 - **可判定**：必需主机（默认 `github.com api.github.com`）没有任何可用 pin → 日志 `FAIL <host>` 且 exit 1；日志超 1 MiB 自动轮转；每轮记录实测耗时。
-- **单实例**：cron / daemon / `ghr` / 手工都可能同时触发；一轮要 228-292 s，重叠会让彼此测到的连通性更差。所以 `select-github-ip.sh` 自带锁：默认"有人在跑就跳过"（cron 不堆积），`ghr` 与 `fix-now.sh` 显式等待（默认 120 s），等不到会明说"本次没有重新择优"。
+- **单实例**：cron / daemon / `ghr` / 手工都可能同时触发；一轮完整择优要 222-353 s，重叠会让彼此测到的连通性更差。所以 `select-github-ip.sh` 自带锁：默认"有人在跑就跳过"（cron 不堆积），`ghr` 与 `fix-now.sh` 显式等待（默认 120 s），等不到会明说"本次没有重新择优"。
+- **两档节奏（这是应对"分钟级抖动"的真正手段）**：`select-github-ip.sh --revalidate` 只复验"现在正在用的地址"——当前 pin 里的每一条（含被标 stale 的，它们仍是 shim/git 实际拿去连的）+ 学习池里最多 `REVALIDATE_EXTRA=4` 个最近验证过的备选，**不走 DoH、不走 `/meta`、不查新 DNS**。本机实测：便宜档 70-97 s / 28 个候选，完整档 222-353 s / 94-97 个候选。排序、pin 格式、门槛、锁、退出码与完整档**完全相同**，只有候选集不同。便宜档复验不出可用地址的必需主机 → 日志 `escalate: revalidation exhausted for <host>` 并在同一进程里立刻跑一次完整档（实测 17s 便宜档 → 升级 → 275s 完整档 → exit 0）。daemon 每 tick 跑便宜档，每 `FULL_EVERY=6` 个 tick 才跑一次完整档。设计理由：16:17 完整档选的三个 `github.com` IP 到 16:2x 全部实测超时，而 17:32 的便宜档 70 s 内就换一个可用的回来——**追得上抖动的只有便宜档**。
 
 ## 调参
 
@@ -91,9 +92,12 @@ bash install.sh --no-select  # 跳过初始择优，交给 daemon / 之后的 fi
 ```
 GITHUB_ROAD_PROBES / GIT_PROBES        服务探测 / git 端点探测次数（默认 5 / 3）
 GITHUB_ROAD_MAX_TIME / GIT_MAX_TIME    根路径 / git+下载路径的总超时，s（默认 10 / 20）
+GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER  0 = 允许"用完超时才答"的样本算可用（默认 1 = 必须完整传完）
 GITHUB_ROAD_MIN_OK / PIN_COUNT         主用门槛 / 每主机 IP 数（默认 2 / 3）
 GITHUB_ROAD_PARALLEL                   并发探测数（默认 8；一轮耗时的主要旋钮）
-GITHUB_ROAD_INTERVAL                   daemon 周期，s（默认 900；实际节奏 = 周期 + 一轮耗时）
+GITHUB_ROAD_INTERVAL                   daemon 的**便宜复验**周期，s（默认 300；真实节奏 = 周期 + 该轮耗时）
+GITHUB_ROAD_FULL_EVERY                 每 N 个 tick 才做一次完整择优（默认 6 -> 完整档约 1800 s）
+GITHUB_ROAD_REVALIDATE_EXTRA           便宜档每主机额外复验的学习池备选数（默认 4；0 = 只复验当前 pin）
 GITHUB_ROAD_GIT_RESOLVE                0 = 不写 git 的 http.curloptResolve
 GITHUB_ROAD_PROXY_PORT                 本地代理端口（默认 18080，只绑 127.0.0.1）
 ```
@@ -101,7 +105,9 @@ GITHUB_ROAD_PROXY_PORT                 本地代理端口（默认 18080，只�
 ## ⚠️ 局限（如实说明）
 
 - **一轮择优是分钟级的事**：候选 ~95 个、每主机 5+3 次探测，实测 **228-292 s**（并发改小更慢、改大更容易被自己挤兑）。"几秒完成"是不成立的。
-- **15 分钟周期追不上分钟级抖动**，所以真正的保险是三件事：多 IP 深度、shim 追加真实 DNS、以及需要时的代理层。别指望"选到的 IP 一直好"。
+- **连接层的失败转移帮不了"连上之后停滞"**：实测把 `github.com` 指到一个只接受 TCP、从不回字节的监听上，`git` 与 `curl` 都在 75 s / 35 s 里毫无输出；`http.lowSpeedLimit=1000 http.lowSpeedTime=10` **不起作用**（两种配置都 75 s 不变，git 的 lowSpeed 只管传输进度，不管握手）。能把这种无限停滞变成**快速失败**的是代理模式的隧道空闲超时（`GITHUB_ROAD_PROXY_TUNNEL_IDLE_TIMEOUT=5` → 客户端 6 s 得到 `SSL_ERROR_SYSCALL`），快速失败之后 `ghr`/`fix-now.sh` 的重选自愈才有意义。
+  择优侧同类坑已经修掉：早先 `probe()` 只看 `http_code`/`content-type`，**把 curl 的退出码丢掉**，于是一个被 `--max-time` 掐断的响应也算"成功"——日志里就有 `pick … (best 5/5, median 10.002s)`（上限正是 10 s），两小时后那三个 IP 全部实测超时。现在要求**传输在预算内完整结束**（curl 28 记为"用完预算"，不计入可用，并写一行 `note … consumed the full time budget …`），`GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER=0` 可退回旧行为。注意两点：判定变严只会让升级/换 IP 更勤，被拒的候选照样已经花掉那 10 s；`head -c` 故意截断 git 探测导致的 curl 23 是**允许**的（否则每台健康的 git 边缘都会被误判坏）。
+- **完整择优追不上分钟级抖动**（一轮实测 222-353 s / 94-97 个候选），所以自愈分成两档：便宜复验只查"正在用的地址"（70-97 s），完整档负责发现新地址。这仍然只是**缓解**：便宜档只在已知的地址里换，如果整批候选都被封，它只会升级成一次完整档然后照样选不出来。别指望"选到的 IP 一直好"——真正保命的是多 IP 深度 + shim 追加真实 DNS + 需要时的代理层。
 - **gh / Go 程序 shim 拦不到**（实测：把 `api.github.com` pin 成黑洞，curl 000 而 `gh api` 仍 200）。要覆盖它们只有代理模式。`dig`/`nslookup` 同理，别用它们判断成败。
 - **只验 `upload-pack`（fetch）不验 `receive-pack`（push）**：公开仓库对匿名 push 一律 401，加这条会把所有候选判坏。push 是否真的好，用 `fix-now.sh`/`ghr git push` 验。
 - **探测依赖两个公开仓库**（`git/git` 的 raw 文件、`octocat/Hello-World` 的 tarball）。它们改名会让对应主机"探测全失败 → 不 pin"，这是**失效安全**方向，恢复要改 `HOST_PROBE` 或用 `GITHUB_ROAD_HOSTS` 去掉该主机。
@@ -115,8 +121,8 @@ GITHUB_ROAD_PROXY_PORT                 本地代理端口（默认 18080，只�
 | 文件 | 用途 |
 |---|---|
 | `libpin.c` / `.so` | `LD_PRELOAD` shim：`getaddrinfo` 与 `gethostbyname*`（含 `_r`）。**pin 在前、真实 DNS 在后**（所以 pin 全挂不会硬失败），按 (inode,size,mtime) 缓存并在变化时重读，线程安全。`GITHUB_ROAD_DEBUG=1` 每次解析一行调试。 |
-| `select-github-ip.sh` | 择优核心：五档候选 → 按主机校验服务 + git 端点 → 成功率/中位时延/迟滞排序 → 写多 IP pin + 写 git `http.curloptResolve` → 沉淀学习池、stale/放弃/老化记账、单实例锁、失败时 exit 1。 |
-| `github-road-daemon.sh` | 常驻自愈：默认 900 s ±10% 抖动，每轮写 `[daemon] alive` 心跳，TERM/INT/EXIT 写 `stopped`，脚本被改则自我 re-exec，取不到锁非 0 退出。 |
+| `select-github-ip.sh` | 择优核心：五档候选 → 按主机校验服务 + git 端点 → 成功率/中位时延/迟滞排序 → 写多 IP pin + 写 git `http.curloptResolve` → 沉淀学习池、stale/放弃/老化记账、单实例锁、失败时 exit 1。`--revalidate` 是同一根管线的便宜档：只复验当前 pin + 学习池里最近的几个备选，复验不出来就自动升级成完整档。 |
+| `github-road-daemon.sh` | 常驻自愈：每 tick（默认 300 s ±10% 抖动）跑便宜复验，每 `GITHUB_ROAD_FULL_EVERY`（默认 6）个 tick 跑一次完整择优；每轮写 `[daemon] alive` 心跳（含 mode 与实测耗时），TERM/INT/EXIT 写 `stopped`，脚本被改则自我 re-exec，取不到锁非 0 退出。 |
 | `ensure-running.sh` | 幂等地把 daemon 拉起来 / 报告它活着（核 `/proc` 命令行而不是只信 pid），清陈旧 lock。 |
 | `status.sh` | 只读体检：调度器（含真实时长来源）、pin 年龄与每主机深度、stale、日志统计、git 固定项一致性、shim 是否激活；非 0 = 有问题。 |
 | `ghr` | `ghr git push …`：带 pin 跑命令，失败则拉起自愈 + 重选一次 + 重试一次；`--doctor`、`--no-retry`。 |
@@ -124,4 +130,4 @@ GITHUB_ROAD_PROXY_PORT                 本地代理端口（默认 18080，只�
 | `fix-now.sh` | 立即重选 + 验证：断言远端 IP ∈ pin、探 git 端点 pkt-line、跑 `git ls-remote`；depth=1 会警告。 |
 | `gh-road-env.sh` | 当前 shell 激活（sh/bash 都能 source，`.so` 不存在时明确失败而不是静默无效）。 |
 | `install.sh` / `uninstall.sh` | 安装/卸载，含 `--check`、`--no-select`；卸载会停 daemon、清两处 shell 钩子、删 `ghr`、撤销 git 固定项。 |
-| `test-selector.sh` / `test-lifecycle.sh` / `test-libpin.sh` / `test-proxy.sh` | 离线回归（无网络）：78 项断言。改任何一块前先跑它们。 |
+| `test-selector.sh` / `test-lifecycle.sh` / `test-libpin.sh` / `test-proxy.sh` | 离线回归（无网络）：98 项断言（29 / 24 / 20 / 25）。改任何一块前先跑它们；`test-libpin.sh` 有负控制（跑改动前的 `libpin.c` 会失败 8 项）。 |

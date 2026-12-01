@@ -93,7 +93,8 @@ bash install.sh --agent claude   # 或指定智能体
 - 改 `C:\...\hosts` → **`getaddrinfo` 的 `LD_PRELOAD` shim**（`libpin.so`，免 root；pin 的 IP 在前、真实 DNS 在后，所以 pin 全挂也不会硬失败）；
 - Windows 计划任务 → **crontab**（有 cron 守护进程时；周期由 `GITHUB_ROAD_INTERVAL` 推导）+ **常驻 daemon 与 `ensure-running.sh`**（本机实测：crontab 装了但系统里根本没有 cron 在跑，所以自愈不能依赖 cron）；
 - **每台主机 pin 多个 IP**（默认 3）作为 addrinfo **失败转移列表**：实测只 pin 1 个 IP 且它恰好坏了 → `curl` 000 / `git` 31 s 超时；pin 两个（坏的前好的后）→ 成功；
-- **按真实端点判定可用**，不是看状态码：`github.com` 要 HTML、`api.github.com` 要 JSON、`raw`/`codeload` 要真实文件与归档，git 主机还要过 `info/refs?service=git-upload-pack` 的 pkt-line 头（实测存在"任何路径都回 200 text/plain OK"的假端点）；
+- **两档自愈节奏**：每 5 分钟跑一次**便宜复验**（只复验"现在正在用的地址"+ 学习池里最近的几个备选，本机实测 70-97 s），每 6 次才做一次**完整择优**（94-97 个候选，实测 222-353 s）；便宜复验选不出可用地址时立刻在同一进程里升级成完整择优（日志 `escalate: …`）。原因：完整择优一轮要 4-6 分钟，追不上分钟级的封锁抖动（实测 16:17 选出的三个 IP 到 16:2x 全部超时，而 70 s 的便宜复验当场换回一个可用的）。
+- **按真实端点判定可用**，不是看状态码：`github.com` 要 HTML、`api.github.com` 要 JSON、`raw`/`codeload` 要真实文件与归档，git 主机还要过 `info/refs?service=git-upload-pack` 的 pkt-line 头（实测存在"任何路径都回 200 text/plain OK"的假端点）；并且**必须在本轮超时预算内完整传完**才算可用——丢掉 curl 退出码时，"把 `--max-time` 用完才答"的样本被记成成功（日志 `best 5/5, median 10.002s`），两小时后那三个 IP 全部实测超时（`GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER=0` 可退回旧行为）；
 - 候选来源含 **GitHub 自己公布的地址**（`GET https://api.github.com/meta` 的 `web`/`git` CIDR —— `github.com` 被封时这个 API 仍是通的）；
 - 三种客户端接法：shim（curl/git 等 libc 客户端）、**git 原生 `http.curloptResolve`**（不依赖 shell 钩子，cron/CI 里也有效，git ≥2.37）、可选的**本地 CONNECT 代理**（实测唯一能覆盖 `gh` 这类 Go 程序的办法：把 `api.github.com` pin 成黑洞后 `curl` 失败而 `gh api` 仍 200）；
 - 可判定：`status.sh` 一屏体检（调度器是否活着、pin 年龄与深度、stale、git 固定项一致性），必需主机选不出可用 IP 时 `select-github-ip.sh` 返回非 0。
@@ -107,7 +108,7 @@ cp -R skills/github-road-linux <你的技能目录>/
 bash <你的技能目录>/github-road-linux/files/install.sh   # 加 --no-select 可跳过初始择优
 ```
 
-`files/install.sh` 会：编译 `libpin.so` → 生成 `~/.hermes/github-pin`（一轮择优实测 228-292 s）→ 向 `~/.bashrc` 与 `~/.profile` 写入**按路径判重**的激活块 → 安装 `~/.local/bin/ghr`（用 pin 跑单条命令并在失败时自愈重试）→ 备份后再写 crontab → 没有 cron 在跑就直接拉起 daemon。`bash files/install.sh --check` 只体检不改动；卸载 `bash files/uninstall.sh`（会停 daemon、清两处 shell 钩子、删 `ghr`、撤销 git 的 `http.curloptResolve`）。完整说明与实测数据见 [`skills/github-road-linux/SKILL.md`](skills/github-road-linux/SKILL.md)。
+`files/install.sh` 会：编译 `libpin.so` → 生成 `~/.hermes/github-pin`（完整择优一轮实测 222-353 s，可加 `--no-select` 跳过并交给自愈）→ 向 `~/.bashrc` 与 `~/.profile` 写入**按路径判重**的激活块 → 安装 `~/.local/bin/ghr`（用 pin 跑单条命令并在失败时自愈重试）→ 备份后再写 crontab（两档：便宜复验 `*/5`、完整择优 `3,33`，由 `GITHUB_ROAD_INTERVAL`/`GITHUB_ROAD_FULL_EVERY` 折算，永不错开到同一分钟）→ 没有 cron 在跑就直接拉起 daemon 并说明"本机真正生效的是 daemon 而不是 crontab"。`bash files/install.sh --check` 只体检不改动；卸载 `bash files/uninstall.sh`（会停 daemon、清两处 shell 钩子、删 `ghr`、按 marker 整块撤销 crontab、撤销 git 的 `http.curloptResolve`）。完整说明与实测数据见 [`skills/github-road-linux/SKILL.md`](skills/github-road-linux/SKILL.md)。
 
 ```bash
 sh files/status.sh                       # 期望：结论「自愈在跑，pin 不旧」，退出码 0

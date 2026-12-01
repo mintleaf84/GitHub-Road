@@ -90,6 +90,9 @@ remove_hook "$BASHRC"
 remove_hook "$PROFILE"
 
 # 3. crontab 条目：同样先备份，再逐字保留其余内容（不删空行）。
+# install.sh 写的是**两条**日程（便宜复核 + 完整择优）加上 marker，全在同一个块里；
+# 这里按 marker 的范围整块删除，所以两条一起消失，不会留下「半套节奏」——这就是两条
+# 必须进同一个块的原因（改 uninstall 的人不需要知道有几条、各自什么日程）。
 if command -v crontab >/dev/null 2>&1; then
     if CUR="$(crontab -l 2>/dev/null)"; then
         if printf '%s\n' "$CUR" | grep -q ">>> ${MARK} >>>"; then
@@ -98,7 +101,7 @@ if command -v crontab >/dev/null 2>&1; then
             if printf '%s\n' "$CUR" >"$BK" 2>/dev/null; then
                 log "已备份当前 crontab -> $BK"
                 if printf '%s\n' "$CUR" | sed "/# >>> ${MARK} >>>/,/# <<< ${MARK} <<</d" | crontab -; then
-                    log "已移除 crontab 自愈条目"
+                    log "已移除 crontab 自愈条目（整个 marker 块：两档日程一起撤）"
                 else
                     log "写入 crontab 失败（原内容未改动，备份见 $BK）"
                 fi

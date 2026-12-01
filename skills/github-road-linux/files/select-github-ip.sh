@@ -19,7 +19,11 @@
 #   2. probe every candidate IP (real HTTPS over TLS via curl --resolve) and ask
 #      whether it actually *serves that host*, not whether it returns a status.
 #      Only syntactically valid IPv4 (four octets, each 0-255) may be probed, and
-#      DoH answers must be A records in the Answer section.
+#      DoH answers must be A records in the Answer section. A sample also has to
+#      have COMPLETED: curl's own exit status is checked, because a transfer cut off
+#      by --max-time still prints http_code=200 with a partial body, and that is how
+#      a stalled edge used to earn "best 5/5, median 10.002s" at MAX_TIME=10s
+#      (GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER, and the measurements at its #SRC).
 #   3. rank the usable addresses by (git-endpoint desc, successes+hysteresis desc,
 #      MEDIAN latency of the successes asc); a PRIMARY pin needs at least
 #      GITHUB_ROAD_MIN_OK successes; addresses that answered at all but with fewer
@@ -41,6 +45,26 @@
 #   7. mirror the pins into git's http.curloptResolve (git >= 2.37), which reaches
 #      git from ANY shell, while the LD_PRELOAD hook only reaches shells that
 #      sourced it.
+#
+# Two run modes, ONE pipeline:
+#     select-github-ip.sh                full selection -- every candidate tier.
+#     select-github-ip.sh --revalidate   cheap re-check of the addresses already in
+#                                        the pin file plus a bounded few recently
+#                                        verified alternates. No api.github.com
+#                                        /meta call, no DoH, no fresh DNS, so it
+#                                        costs seconds instead of the measured
+#                                        253-301 s of a full round, and can run 6x
+#                                        more often. Ranking, MIN_OK, hysteresis,
+#                                        pin format, lock and exit codes are the
+#                                        same code, not a copy of it. If a host in
+#                                        GITHUB_ROAD_REQUIRED_HOSTS ends such a
+#                                        pass without a verified address, this
+#                                        process runs a full pass immediately
+#                                        ("escalate:" in the log) -- a cheap check
+#                                        must never become a way to freeze a bad
+#                                        pin. The "RUN MODE" block just above
+#                                        run_pass() carries the measurements that
+#                                        made this necessary.
 #
 # Several IPs per host are kept on purpose, and not as a nicety: libpin.so hands
 # them to the client as a failover list. Measured 2026-12-01: pinning exactly ONE
@@ -83,10 +107,14 @@
 # working paths into false negatives (6 s "failures"). Hence: bounded fan-out
 # (GITHUB_ROAD_PARALLEL), per-probe-path budgets, and a wall-time line logged on
 # every run so "is it slow?" is answerable from the log. Measured cost after these
-# changes: 94-97 candidate probes per run, 228-292 s wall time at PARALLEL=8 while
-# the link was degraded. An earlier version of this comment claimed the run
+# changes: 94-97 candidate probes per full pass, 222-353 s wall time at PARALLEL=8
+# while the link was degraded (log 16:41:56=222s, 16:21:51=253s, 17:02:41=268s,
+# 17:23:05=353s). An earlier version of this comment claimed the run
 # finishes "in seconds"; it does not, and the 71 s figure it was based on came
-# from a version that was cutting the same probes short.
+# from a version that was cutting the same probes short -- which is also the reason
+# a cut-off transfer must not count as an answer (see REQUIRE_COMPLETE in CONFIG).
+# The cadence problem is answered by the cheap --revalidate pass (69-104 s for
+# 27-28 candidates), not by making a full pass cheaper.
 #
 # The winning IPs are written to the pin file read by libpin.so, so no root and
 # no /etc/hosts edit is required.
@@ -119,6 +147,10 @@
 #     GITHUB_ROAD_GIT_PROBES       git-endpoint probes per candidate on git hosts (default 3)
 #     GITHUB_ROAD_MIN_BODY         bytes a reply must exceed to count as real (default 64 B)
 #     GITHUB_ROAD_PARALLEL         concurrent candidate probes               (default 8)
+#     GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER
+#                                1 = a sample counts only if curl completed the transfer
+#                                  inside its budget; 0 = judge the reply fields only
+#                                  (default 1)
 #   candidate budget per host (counts)
 #     GITHUB_ROAD_MAX_CANDIDATES   candidate IPs probed per host             (default 24)
 #     GITHUB_ROAD_MAX_LEARNED      IPs kept per host in the learned pool     (default 12)
@@ -128,6 +160,9 @@
 #     GITHUB_ROAD_META_ENUM_PREFIX_MIN
 #                                prefixes at least this specific are enumerated in full (default /24)
 #     GITHUB_ROAD_DNS_MAX          local resolver answers used               (default 4)
+#   cheap revalidation (--revalidate)
+#     GITHUB_ROAD_REVALIDATE_EXTRA learned-pool alternates probed per host, on top
+#                                of the addresses already in the pin file         (default 4)
 #   selection policy (counts)
 #     GITHUB_ROAD_MIN_OK           successes required for a primary pin      (default 2)
 #     GITHUB_ROAD_PIN_HYSTERESIS   ok-count bonus for the current pins       (default 1)
@@ -192,15 +227,65 @@ PROBES="${GITHUB_ROAD_PROBES:-5}"                       # n service probes per c
 GIT_PROBES="${GITHUB_ROAD_GIT_PROBES:-3}"               #SRC: with only 2 repeats a single lucky pkt-line was enough to rank an address as a git edge; 3 gives a majority to compare against
 MIN_BODY="${GITHUB_ROAD_MIN_BODY:-64}"                  # B: a reply must exceed this to count as real (the LB health endpoints answer 4 B "OK")
 PARALLEL="${GITHUB_ROAD_PARALLEL:-8}"                   # n concurrent candidate probes #SRC: replaces the unbounded fan-out that measured 71 s wall time; 8 concurrent TLS handshakes keeps the run short without hammering one edge
+# --- what counts as an answered probe (n: 1 = strict, 0 = lenient) -----------
+# A sample counts toward ok only when curl itself completed the transfer inside its
+# budget. Without this, "--max-time cut the transfer off" is indistinguishable from
+# "the edge answered": curl still prints http_code=200, a content-type, a partial
+# body and time_total == the budget, so a stalled edge scores a full set of
+# "successes" at exactly the budget and clears MIN_OK as a PRIMARY pin.
+# #SRC: measured 2026-12-01 in this box's own log -- 16:17:34 "pick github.com ->
+# 140.82.114.4 140.82.112.3 140.82.112.4 (best 5/5, median 10.002s ...)" and
+# 16:41:54 the same shape at median 10.001s, while MAX_TIME=10 s: five samples, all
+# five finished AT the limit. Minutes later those addresses failed a git-endpoint
+# probe ("curl: (28) Connection timed out"), and a git ls-remote to the first
+# connected at TCP level and then produced no bytes in 90 s. "Answered only after
+# burning the whole budget" is precisely the address that goes dead between rounds.
+# Set to 0 to restore the old lenient rule. Risk of 0: MIN_OK becomes a count of
+# "answered eventually", which is what produced the two picks above -- and the
+# ranking's median-latency tiebreak cannot save it, because both are still PRIMARY
+# candidates and a degraded link has nothing better to offer in the same run.
+# No new latency threshold is introduced: the judgement is curl's own exit status
+# against the budgets already in this block (CONNECT_TIMEOUT / MAX_TIME /
+# GIT_MAX_TIME), per /root/uspex-re/ANTI_OVERFIT_RULES.md R1 (named constant +
+# provenance, no duplicated values).
+# Cost interaction, with the numbers this box measures: a cheap pass costs 69-132 s
+# for 27-28 candidates (log 17:32:54 "revalidate: run wall 69s (candidates probed:
+# 28)", 17:49:59 "104s (candidates probed: 27)", 18:27:24 "total wall 132s"), a full
+# round 222-353 s for 97 candidates (16:41:56, 16:21:51, 17:02:41, 17:23:05). A
+# stricter pass escalates MORE often -- cheap pass finds nothing usable -> full pass
+# -- i.e. it trades more full rounds (and their probe traffic) for pins that are less
+# likely to be dead minutes later. Note the probe cost itself does not change: a
+# candidate that is now rejected for hitting the budget still took the whole budget
+# (MAX_TIME/GIT_MAX_TIME) to reject. Keeping the previous pins marked stale is the
+# designed fallback when nothing usable exists; the give-up counter counts rounds
+# with no *usable* answer, so a permanently-at-budget host can also be paused.
+REQUIRE_COMPLETE="${GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER:-1}"
 
 # --- candidate budget per host (n) -------------------------------------------
-MAX_CAND="${GITHUB_ROAD_MAX_CANDIDATES:-24}"            #SRC: the union this box can actually produce (learned 12 + meta 12 + DNS 4 + DoH + fallback 18) is larger than the old 16 cap, which is what starved the fresh tiers. Cost measured 2026-12-01: 94-97 candidates per run, 228-292 s wall at PARALLEL=8 on a degraded link -- the old unbounded run logged 71 s but only because --max-time 10 truncated the same probes, so the two numbers are not comparable. GITHUB_ROAD_PARALLEL is the knob.
+MAX_CAND="${GITHUB_ROAD_MAX_CANDIDATES:-24}"            #SRC: the union this box can actually produce (learned 12 + meta 12 + DNS 4 + DoH + fallback 18) is larger than the old 16 cap, which is what starved the fresh tiers. Cost measured 2026-12-01: 94-97 candidates per full pass, 222-353 s wall at PARALLEL=8 on a degraded link (log 16:41:56=222s, 16:21:51=253s, 17:02:41=268s, 17:23:05=353s) -- the old unbounded run logged 71 s but only because --max-time 10 truncated the same probes, so the two numbers are not comparable. GITHUB_ROAD_PARALLEL is the knob; the cheap pass (see REVALIDATE_EXTRA) is what changed the cadence, not this budget.
 MAX_LEARNED="${GITHUB_ROAD_MAX_LEARNED:-12}"            # n IPs kept per host in the learned pool
 FRESH_MIN="${GITHUB_ROAD_FRESH_MIN:-8}"                 #SRC: audit 2026-12-01 -- MAX_LEARNED=12 inside the old 16-slot budget left 0 probes for meta/DoH/DNS/fallback; 8 guarantees every live tier is exercised on every run
 META_MAX="${GITHUB_ROAD_META_MAX:-12}"                  #SRC: docs.github.com/en/rest/meta/meta states these are GitHub's published address ranges, i.e. the authoritative candidate list; 12 per host covers the /32 and /24 entries (the hosted addresses) and still leaves half of MAX_CAND for the other tiers
 META_SAMPLE="${GITHUB_ROAD_META_SAMPLE:-8}"             #SRC: prefixes shorter than /24 (a /16 is 65536 addresses) cannot be enumerated without starving every other tier; 8 sampled addresses each
 META_ENUM_PREFIX_MIN="${GITHUB_ROAD_META_ENUM_PREFIX_MIN:-24}"  # /N: at or longer than this prefix a block is enumerated in full #SRC: docs.github.com/en/rest/meta/meta publishes the hosted services as /32 and /24 entries; anything broader (a /16 = 65536 addresses) would evict every other tier, so it is sampled with META_SAMPLE instead
 DNS_MAX="${GITHUB_ROAD_DNS_MAX:-4}"                     #SRC: an authoritative GitHub edge publishes several A records -- the failover set the resolver already knows; the old code used exactly one
+
+# --- cheap revalidation, --revalidate mode (n) --------------------------------
+# How many alternates a cheap pass may try beyond the addresses that are pinned
+# right now. The whole point of the mode is that it stays small enough to run
+# every few minutes, so this is a cost budget, not a quality dial.
+# #SRC: measured 2026-12-01 on this box. A full pass costs 253s (16:21:51, 97
+# candidate probes) and 301s (16:17:37) -- a "check the pin again" cycle cannot be
+# built out of that. The blockage has a minutes-scale period: the set pinned at
+# 16:17 as "best 5/5" failed a git-endpoint probe at ~16:25, i.e. ~8 minutes, and
+# at 16:27 an address in that set completed the TCP handshake and then produced no
+# bytes for 90s. So the cheap pass must be small: all THREE of those addresses went
+# bad together, so the alternates have to be enough to replace a whole PIN_COUNT=3
+# set in one pass -> 4 = PIN_COUNT+1, and no more, because every extra candidate
+# costs PROBES=5 requests plus, on a dead address, 5xCONNECT_TIMEOUT=3s of pure
+# waiting. Result: at most PIN_COUNT+REVALIDATE_EXTRA=7 candidates per host instead
+# of MAX_CAND=24 plus the discovery round-trips (meta + 3 DoH providers + getent).
+REVALIDATE_EXTRA="${GITHUB_ROAD_REVALIDATE_EXTRA:-4}"   # n learned-pool alternates per host, most recently verified first; 0 = re-check the current pins only
 
 # --- selection policy (n) ----------------------------------------------------
 MIN_OK="${GITHUB_ROAD_MIN_OK:-2}"                       #SRC: the pin chosen at 08:57 with "best 1/5" was dead by 10:20 (measured 2026-12-01); one success is not evidence
@@ -226,6 +311,12 @@ DNS_TYPE_A=1                                            #SRC: law: RFC 1035 -- q
 HTTP_OK_STATUS=200                                      #SRC: law: RFC 9110 -- 200 OK is the only reply accepted as "this edge really serves the path" (a 301 body is empty, and the LB health endpoints answer 200 + 4 bytes, which MIN_BODY rejects); it is a protocol fact, not a per-host setting, so HOST_PROBE writes it through this name
 GIT_VER_MINOR_SCALE=100                                 #SRC: dimless: versions are compared as major*100+minor so 2.37 -> 237 = GIT_RESOLVE_MIN_VER
 GIT_RESOLVE_MIN_VER=237                                 #SRC: http.curloptResolve was introduced in git 2.37 (git help config); this box runs git 2.43 and a -c http.curloptResolve fetch succeeded in 1 s while the default resolver failed
+# curl(1) EXIT CODES -- the transport facts probe() and probe_git() judge a sample
+# by. They are not tunables and no new latency threshold is implied: 0 means the
+# transfer completed inside the budget that CONFIG already declares.
+CURL_EXIT_OK=0                                          #SRC: curl(1) "EXIT CODES": 0 = success, the whole transfer completed
+CURL_EXIT_WRITE_ERROR=23                                #SRC: curl(1) "EXIT CODES": 23 = write error. For probe_git() this is OUR OWN doing: `head -c "$GIT_PROBE_BYTES"` closes the pipe on purpose, so curl cannot finish writing; treating it as a failure would call every healthy git edge broken, and accepting it also proves the reply was at least GIT_PROBE_BYTES long. It cannot occur for probe() (-o /dev/null, no pipe), so allowing it there changes nothing.
+CURL_EXIT_TIMEOUT=28                                    #SRC: curl(1) "EXIT CODES": 28 = operation timed out, i.e. --max-time / --connect-timeout was consumed; this is the exact code the live log hit at 16:25 ("curl: (28) Connection timed out")
 
 # --- host sets and output ----------------------------------------------------
 GIT_HOSTS="${GITHUB_ROAD_GIT_HOSTS:-github.com}"
@@ -533,14 +624,31 @@ answer_ok() { # $1 = host, $2 = code, $3 = content_type, $4 = size -> 0 if genui
 }
 
 # Print "HTTPCODE|CONTENT_TYPE|SIZE|TIME_TOTAL" for a host via one IP
-# (direct, proxy ignored).
-probe() {
+# (direct, proxy ignored) into PROBE_OUT, and return CURL's own exit status.
+# The exit status is the point: a transfer that --max-time cut off still prints
+# http_code=200 with a partial body, so the fields alone cannot tell "answered"
+# from "stalled for the whole budget" (see REQUIRE_COMPLETE in CONFIG for the
+# measurements). No pipe is involved here (-o /dev/null), so the status is exact.
+probe() { # $1 = host, $2 = ip -> sets PROBE_OUT, returns curl's exit status
     local host="$1" ip="$2"
+    PROBE_OUT=""; PROBE_RC="$CURL_EXIT_OK"
     probe_spec "$host"
-    curl -s -o /dev/null --noproxy '*' \
+    PROBE_OUT="$(curl -s -o /dev/null --noproxy '*' \
         --connect-timeout "$CONNECT_TIMEOUT" --max-time "$SPEC_MAXTIME" \
         --resolve "${host}:${HTTPS_PORT}:${ip}" "https://${host}${SPEC_PATH}" \
-        -w '%{http_code}|%{content_type}|%{size_download}|%{time_total}' 2>/dev/null
+        -w '%{http_code}|%{content_type}|%{size_download}|%{time_total}' 2>/dev/null)"
+    PROBE_RC="$?"
+    return "$PROBE_RC"
+}
+
+# Is a curl status "the transfer completed"? 0 always. 23 only happens for the
+# bounded git read below, where head -c closes the pipe on purpose (see the
+# constant). Anything else -- 28 in particular -- means it did not finish.
+transfer_complete() { # $1 = curl exit status -> 0 when the transfer completed
+    case "${1:-$CURL_EXIT_OK}" in
+        "$CURL_EXIT_OK"|"$CURL_EXIT_WRITE_ERROR") return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 is_git_host() {
@@ -560,15 +668,39 @@ is_git_host() {
 # check: GitHub answers that with 401 "No anonymous write access" on every
 # healthy edge, so it would mark all candidates broken and pin nothing. A
 # working upload-pack implies a working receive-pack on the same edge.
-probe_git() { # $1 = host, $2 = ip -> 0 if the git endpoint answers correctly
-    local resp
-    resp="$(curl -s -D - --noproxy '*' \
+#
+# Completeness (REQUIRE_COMPLETE): the reply bytes alone are not enough here
+# either. The response is piped through `head -c "$GIT_PROBE_BYTES"`, a pipeline's
+# status is head's, and a head-truncated capture cannot tell a complete header
+# block from one where the transfer then stalled until --max-time fired. So curl's
+# status is taken from PIPESTATUS[0] (the pipeline runs in the function body, not
+# inside a command substitution, where it would be unreachable), the bounded read
+# is kept, and the two verdicts are reported separately:
+#   return 0            -> the endpoint is right AND the transfer completed
+#   GIT_FIELDS_OK=1     -> the bytes were a genuine advertisement (so a rejection
+#                          below is about completeness, not about the answer)
+#   GIT_RC=<n>          -> curl's own status, for the caller's budget note
+probe_git() { # $1 = host, $2 = ip -> 0 if the git endpoint answers correctly and
+              # the transfer completed (within GIT_MAX_TIME, see REQUIRE_COMPLETE)
+    local body="${TMPDIR:-/tmp}/gh-gitprobe.$$"
+    GIT_RC="$CURL_EXIT_OK"; GIT_FIELDS_OK=0
+    # head -c stays: the advertisement of a large repo is far bigger than the first
+    # pkt-line, and downloading all of it from every candidate is not free.
+    curl -s -D - --noproxy '*' \
         --connect-timeout "$CONNECT_TIMEOUT" --max-time "$GIT_MAX_TIME" \
         --resolve "${1}:${HTTPS_PORT}:${2}" \
         "https://${1}/${GIT_REPO}.git/info/refs?service=git-upload-pack" \
-        2>/dev/null | head -c "$GIT_PROBE_BYTES")"
-    printf '%s' "$resp" | grep -qiE 'content-type:[[:space:]]*application/x-git' || return 1
-    printf '%s' "$resp" | grep -qE '00[0-9a-f]{2}# service=git-upload-pack' || return 1
+        2>/dev/null | head -c "$GIT_PROBE_BYTES" >"$body"
+    GIT_RC="${PIPESTATUS[0]}"
+    if grep -qiE 'content-type:[[:space:]]*application/x-git' "$body" \
+       && grep -qE '00[0-9a-f]{2}# service=git-upload-pack' "$body"; then
+        GIT_FIELDS_OK=1
+    fi
+    rm -f "$body"
+    [ "$GIT_FIELDS_OK" = 1 ] || return 1
+    if [ "$REQUIRE_COMPLETE" = 1 ] && ! transfer_complete "$GIT_RC"; then
+        return 1
+    fi
     return 0
 }
 
@@ -584,17 +716,31 @@ median_of() {
     }'
 }
 
-# One candidate, one result line: "<host> <ip> <ok> <median> <gitok>".
+# One candidate, one result line: "<host> <ip> <ok> <median> <gitok> <cut>".
+# <cut> is how many samples of THIS candidate had a genuine-looking reply but were
+# rejected for not completing the transfer (curl 28 = the time budget). It exists
+# only so the main flow can tell "nothing answered" apart from "answered too late"
+# in one log line; it does not enter the ranking (which reads fields 1-5).
 # Runs as its own process via xargs -P (see PROBE FAN-OUT below) so the fan-out is
 # bounded; it re-reads the same configuration from the environment.
 probe_worker() { # $1 = "<host> <ip>"
-    local host="${1%% *}" ip="${1##* }" r code ctype size t ok=0 gitok=0
+    local host="${1%% *}" ip="${1##* }" r code ctype size t crc ok=0 gitok=0 cut=0
     local -a good=()
     valid_ipv4 "$ip" || return 0
     for ((r = 0; r < PROBES; r++)); do
-        IFS='|' read -r code ctype size t < <(probe "$host" "$ip")
-        [ -n "${code:-}" ] || code=000      # curl prints no code at all when nothing answered; 000 is the print-only sentinel (it never matches SPEC_STATUS)
+        probe "$host" "$ip"
+        crc="$PROBE_RC"
+        IFS='|' read -r code ctype size t <<<"$PROBE_OUT"
+        # print-only placeholder for a reply with no status line at all; the
+        # decision below is made on curl's exit status, not on this field.
+        [ -n "${code:-}" ] || code=000
         if answer_ok "$host" "$code" "$ctype" "${size:-0}"; then
+            if [ "$REQUIRE_COMPLETE" = 1 ] && ! transfer_complete "$crc"; then
+                # The reply looked right; curl did not finish getting it. This is
+                # the case the old code counted as a success at exactly the budget.
+                [ "$crc" = "$CURL_EXIT_TIMEOUT" ] && cut=$((cut + 1))
+                continue
+            fi
             ok=$((ok + 1))
             good+=("${t:-0}")
         fi
@@ -608,10 +754,15 @@ probe_worker() { # $1 = "<host> <ip>"
     # an unreachable one is dropped by the ranking either way.
     if [ "$ok" -gt 0 ] && is_git_host "$host"; then
         for ((r = 0; r < GIT_PROBES; r++)); do
-            probe_git "$host" "$ip" && gitok=$((gitok + 1))
+            if probe_git "$host" "$ip"; then
+                gitok=$((gitok + 1))
+            elif [ "${GIT_FIELDS_OK:-0}" = 1 ] && [ "${GIT_RC:-0}" = "$CURL_EXIT_TIMEOUT" ]; then
+                # a real advertisement whose transfer stalled: same class as above
+                cut=$((cut + 1))
+            fi
         done
     fi
-    printf '%s %s %d %s %d\n' "$host" "$ip" "$ok" "$t" "$gitok"
+    printf '%s %s %d %s %d %d\n' "$host" "$ip" "$ok" "$t" "$gitok" "$cut"
 }
 
 # --- candidate tiers ----------------------------------------------------------
@@ -812,7 +963,8 @@ fi
 # cron + daemon + `ghr` retry + a manual fix-now can all start a selection at the
 # same moment. Two runs reading OLD_PINS/learned pool at their start and then each
 # `mv`-ing the pin file means the later one silently throws away the other's
-# results, and on this link a run costs 228-292s, so overlapping runs also double
+# results, and on this link a full pass costs 222-353s (a cheap --revalidate pass
+# 69-104s), so overlapping runs also double
 # the congestion that the ranking is trying to measure.
 # A run that finds the lock busy is NOT a failure: the run that holds the lock is
 # doing the same work, so this path exits 0 on purpose. An interactive caller
@@ -838,52 +990,16 @@ elif ! flock -n 9 2>/dev/null; then
     exit 0
 fi
 
-rotate_log
-log "select-github-ip start (pid $$)"
-say "[-] selecting GitHub IPs (hosts: $HOSTS, probes/IP: $PROBES, git probes/IP: $GIT_PROBES, min-ok: $MIN_OK, pin-count: $PIN_COUNT)"
 
-load_host_state
 
-# Last-known-good pins from the previous run: kept when a host has no reachable
-# IP this time (marked stale in the pin file) instead of falling back to DNS.
-declare -A OLD_PINS=()
-if [ -f "$PIN_FILE" ]; then
-    while read -r old_host old_ip _; do
-        case "$old_host" in ''|\#*) continue ;; esac
-        valid_ipv4 "$old_ip" || continue
-        OLD_PINS[$old_host]="${OLD_PINS[$old_host]:-}$old_ip "
-    done <"$PIN_FILE"
-fi
+# =============================================================================
+# PASS HELPERS -- bookkeeping every pass uses. They own no pass state: OLD_PINS /
+# PICKED / USABLE / HS_* are globals that run_pass() resets. Keeping the
+# definitions OUT of run_pass() is what lets the escalated full pass call the same
+# code instead of a copy of it -- "same pipeline, same ranking" has to be true by
+# construction, not by comment.
+# =============================================================================
 
-# Build the (host ip) work list from the interleaved tiers, deduped and budgeted.
-load_learned
-declare -A SKIP=()
-PAIRS=""
-for host in $HOSTS; do
-    [ -n "${HOST_ALIAS[$host]:-}" ] && continue   # inherits another host's IPs
-    if skipped_host "$host"; then
-        SKIP[$host]=1
-        say "[--] $host: skipped this run (give-up window, see GITHUB_ROAD_GIVEUP_AFTER)"
-        continue
-    fi
-    PAIRS="${PAIRS}$(pairs_for "$host")"$'\n'
-done
-CAND_TOTAL="$(printf '%s\n' "$PAIRS" | grep -c '[^[:space:]]' || true)"
-
-RESULTS="$(mktemp "${TMPDIR:-/tmp}/gh-road.XXXXXX")"
-PIN_DIR="$(dirname "$PIN_FILE")"
-mkdir -p "$PIN_DIR" 2>/dev/null || { say "[!!] cannot create pin directory: $PIN_DIR"; exit 1; }
-PIN_TMP="$(mktemp "$PIN_DIR/.gh-pin.XXXXXX")" || { say "[!!] cannot create temp file in $PIN_DIR"; exit 1; }
-trap 'rm -f "$RESULTS" "$PIN_TMP" "${PIN_TMP}.final"' EXIT
-
-# PROBE FAN-OUT: bounded with xargs -P (GNU xargs, i.e. Linux, like the rest of
-# this skill). Unbounded subshells were what made a run take 71 s (58-98 s in the
-# log): up to 6 hosts x 16 candidates x 7 requests were in flight at once.
-if [ "$CAND_TOTAL" != 0 ]; then
-    printf '%s\n' "$PAIRS" | xargs -P "$PARALLEL" -d '\n' -I '{}' \
-        bash "${BASH_SOURCE[0]}" --probe-worker '{}' >>"$RESULTS"
-fi
-wait
 
 # Nothing reached MIN_OK for this host: keep the previous pins, but remember when
 # the trouble ACTUALLY started. The old code re-stamped "# stale since <now>" on
@@ -901,14 +1017,14 @@ keep_previous_pins() { # $1 = host -> 0 if pins were written, 1 if the host is u
     age=$((NOW - first))
     if [ "$age" -ge "$((STALE_TTL_DAYS * SECS_PER_DAY))" ]; then
         unset "HS_FIRST_STALE[$host]"
-        say "[!!] $host: no reachable IP for $((age / SECS_PER_DAY))d >= GITHUB_ROAD_STALE_TTL_DAYS=${STALE_TTL_DAYS}d - pins dropped (fallback to DNS)"
+        say "[!!] $host: no usable IP for $((age / SECS_PER_DAY))d >= GITHUB_ROAD_STALE_TTL_DAYS=${STALE_TTL_DAYS}d - pins dropped (fallback to DNS)"
         log "stale-expired $host: unverified for $((age / SECS_PER_DAY))d, dropped the stale pins"
         return 1
     fi
     old="${OLD_PINS[$host]:-}"
     if [ -z "$old" ]; then
-        say "[!!] $host: no IP answered - no pin (fallback to DNS)"
-        log "fail $host: no reachable IP, no previous pins, DNS fallback"
+        say "[!!] $host: no usable IP - no pin (fallback to DNS)"
+        log "fail $host: no usable IP, no previous pins, DNS fallback"
         return 1
     fi
     printf '# stale since %s (age %dh): no IP reached MIN_OK=%s, keeping previous pins\n' \
@@ -924,11 +1040,21 @@ keep_previous_pins() { # $1 = host -> 0 if pins were written, 1 if the host is u
     return 0
 }
 
-# Give-up bookkeeping: a host that nothing answered at all for GIVEUP_AFTER
-# consecutive rounds stops burning a full candidate budget (gist.github.com failed
-# 43/43 rounds since October on this box).
+# Give-up bookkeeping: a host that produced no usable answer at all for
+# GIVEUP_AFTER consecutive rounds stops burning a full candidate budget
+# (gist.github.com failed 43/43 rounds since October on this box).
+# That counter is about the FULL candidate budget, which is why the pass modes are
+# treated differently: a cheap pass probes pins + at most REVALIDATE_EXTRA by
+# design, so "nothing answered in that tiny set" is NOT the evidence this counter
+# was written for and does not increment it; escalation guarantees a required host
+# still gets a full pass the moment a cheap pass comes up empty. A verified answer
+# DOES reset the counter in either mode -- that direction is strong evidence
+# either way.
 count_round() { # $1 = host, $2 = best ok count seen for it this round
     local host="$1" best="$2" n u
+    if [ "$best" = 0 ] && [ "${PASS_MODE:-full}" != full ]; then
+        return 0
+    fi
     if [ "$best" = 0 ]; then
         n=$(( ${HS_FAIL_ROUNDS[$host]:-0} + 1 ))
         HS_FAIL_ROUNDS[$host]=$n
@@ -939,7 +1065,7 @@ count_round() { # $1 = host, $2 = best ok count seen for it this round
             HS_SKIP_LOGGED[$host]="$u"
             unset "HS_FAIL_ROUNDS[$host]"
             say "[!!] $host: $n consecutive all-failed rounds - not probing until $(fmt_ts "$u")"
-            log "giveup $host: $n rounds >= GITHUB_ROAD_GIVEUP_AFTER without any answer, pausing probes for ${GIVEUP_DAYS}d"
+            log "giveup $host: $n rounds >= GITHUB_ROAD_GIVEUP_AFTER without a usable answer, pausing probes for ${GIVEUP_DAYS}d"
         fi
     elif [ -n "${HS_FAIL_ROUNDS[$host]:-}" ]; then
         HS_FAIL_ROUNDS[$host]=0
@@ -947,158 +1073,386 @@ count_round() { # $1 = host, $2 = best ok count seen for it this round
     fi
 }
 
-# Report and write the pins per host.
-declare -A PICKED=()        # host -> the addresses written to the pin file
-declare -A USABLE=()        # host -> got at least one primary (>= MIN_OK) pin
-declare -A RESOLVE_ENTRY=() # host -> the git http.curloptResolve entry we set
-for host in $HOSTS; do
-    if is_git_host "$host"; then need_git=1; else need_git=0; fi
+# The candidate set for --revalidate: it replaces the tier interleave of
+# pairs_for() and nothing else.
 
-    # A host inside its give-up window is not probed at all this round, so its
-    # probe counters are not touched; its previous pins still age out normally.
-    if [ -n "${SKIP[$host]:-}" ]; then
-        say "[--] $host: not probed this run (give-up window)"
-        keep_previous_pins "$host" || true
-        continue
+revalidate_pairs() { # $1 = host -> "<host> <ip>" lines
+    local host="$1" ip seen=" " alts
+    # 1. every address the pin file hands to clients for this host right now,
+    #    INCLUDING the stale-marked ones (a "# stale since" line is a comment; the
+    #    addresses under it are still what libpin.so and git are being given, so
+    #    they are precisely what has to be re-checked). Pin-file order is kept:
+    #    the ranking gives an incumbent PIN_HYSTERESIS, and an address that still
+    #    answers must not be displaced by an equally-good newcomer.
+    for ip in ${OLD_PINS[$host]:-}; do
+        valid_ipv4 "$ip" || continue
+        case "$seen" in *" $ip "*) continue ;; esac
+        seen="$seen$ip "
+        printf '%s %s\n' "$host" "$ip"
+    done
+    # 2. at most REVALIDATE_EXTRA alternates from the learned pool, ordered by
+    #    last_ok (most recently verified first). #SRC: the 16:17 flap killed all
+    #    THREE pinned github.com addresses at once, so the alternates have to be
+    #    enough to replace a whole PIN_COUNT set; REVALIDATE_EXTRA (4) is one more
+    #    than PIN_COUNT (3) for exactly that reason, and no more, or the cheap
+    #    pass stops being cheap. An address already being re-checked is not counted
+    #    again.
+    alts="$(for ip in ${LEARNED[$host]:-}; do
+                valid_ipv4 "$ip" || continue
+                printf '%s %s\n' "${LEARNED_TS["$host $ip"]:-0}" "$ip"
+            done | sort -k1,1nr \
+              | awk -v inuse="$seen" '
+                    BEGIN { n = split(inuse, a, " "); for (i = 1; i <= n; i++) skip[a[i]] = 1 }
+                    !($2 in skip) { print $2 }' \
+              | head -n "$REVALIDATE_EXTRA")"
+    for ip in $alts; do
+        case "$seen" in *" $ip "*) continue ;; esac
+        seen="$seen$ip "
+        printf '%s %s\n' "$host" "$ip"
+    done
+}
+
+# =============================================================================
+# RUN MODE -- one selection pass, either the expensive complete one or the cheap
+# revalidation. Both share the pipeline, the ranking, the pin format, the lock and
+# the exit-code semantics; ONLY the candidate set differs.
+#
+# Why a cheap mode exists (all measured on this box, 2026-12-01, read back from
+# the log -- so the cost model below is not a guess):
+#   16:17  a full pass pins github.com -> 140.82.114.4 140.82.112.3 140.82.112.4,
+#          every one "best 5/5"; that run cost 301s ("run wall 301s").
+#   16:21  another full pass -- 253s, 97 candidate probes -- ends with the line
+#          "FAIL github.com: no usable pin this run".
+#   ~16:25 those same three addresses fail a git-endpoint probe:
+#          "curl: (28) Connection timed out".
+#   16:27  TCP is fine again: "Connected to github.com (140.82.114.4) port 443",
+#          and then NO BYTES for 90 s.
+# So the blockage flaps on a MINUTES scale (~8 min from "best 5/5" to "all three
+# dead"), a client can sit 90s per attempt on an address that only completes the
+# handshake, and a full round costs 253-301s. Re-probing EVERYTHING often enough
+# to see a flap is unaffordable; re-checking the addresses clients are ACTUALLY
+# using is cheap. That is --revalidate: no api.github.com/meta, no DoH, no fresh
+# DNS tier -- those tiers exist to DISCOVER an address, and discovery was not the
+# failure here (the 16:17 pins were fresh and still went bad in 8 minutes).
+# Discovery still happens, just at its own cadence: the daemon's full ticks and
+# the escalation below.
+# =============================================================================
+MODE="full"
+case "${1:-}" in
+    --revalidate) MODE="revalidate" ;;
+    '')           : ;;
+    *)            log "note: unknown argument '$1' -- running a full selection" ;;
+esac
+
+# --- process-level state: loaded ONCE, even when this process runs two passes ---
+# Host state and the learned pool are process bookkeeping, not pass output:
+# re-reading them for an escalated pass would re-log the pool trimming and append
+# the same addresses twice to LEARNED. The PIN FILE, by contrast, is re-read by
+# every pass (inside run_pass), because the first pass may have changed it and the
+# second pass must not fight its own first half over hysteresis.
+rotate_log
+load_host_state
+load_learned
+
+# Per-pass output tables. Declared here so they exist as globals; run_pass()
+# empties them at the top of every pass.
+declare -A OLD_PINS=() PICKED=() USABLE=() RESOLVE_ENTRY=() SKIP=()
+PASS_NUM=0
+
+# One selection pass. Everything a pass DECIDES is reset here; the lock is NOT
+# taken here -- this process already holds it, so an escalated pass costs no
+# second lock and two passes can never overlap each other or double the
+# congestion the ranking is trying to measure.
+run_pass() { # $1 = full | revalidate
+    PASS_MODE="$1"
+    PASS_NUM=$((PASS_NUM + 1))
+    PASS_START="$(date +%s)"
+    unset OLD_PINS PICKED USABLE RESOLVE_ENTRY SKIP
+    declare -gA OLD_PINS PICKED USABLE RESOLVE_ENTRY SKIP
+
+    log "select-github-ip start (pid $$, pass $PASS_NUM, mode: $PASS_MODE)"
+    say "[-] selecting GitHub IPs (mode: $PASS_MODE, hosts: $HOSTS, probes/IP: $PROBES, git probes/IP: $GIT_PROBES, min-ok: $MIN_OK, pin-count: $PIN_COUNT)"
+
+
+    # Last-known-good pins from the previous run: kept when a host has no reachable
+    # IP this time (marked stale in the pin file) instead of falling back to DNS.
+    # Read from disk at the START of every pass: after an escalation the first pass
+    # has already rewritten the file, and the full pass must judge hysteresis
+    # against the pins that are actually live now, not against the ones from before
+    # the cheap pass. (No `declare` here: bash `declare` inside a function is
+    # function-local, and this table is the pass state that run_pass() resets and
+    # the helpers below read -- declaring it again would silently make a second one.)
+    if [ -f "$PIN_FILE" ]; then
+        while read -r old_host old_ip _; do
+            case "$old_host" in ''|\#*) continue ;; esac
+            valid_ipv4 "$old_ip" || continue
+            OLD_PINS[$old_host]="${OLD_PINS[$old_host]:-}$old_ip "
+        done <"$PIN_FILE"
     fi
 
-    # Hosts that cannot be probed on their own inherit a validated edge.
-    alias_for="${HOST_ALIAS[$host]:-}"
-    if [ -n "$alias_for" ]; then
-        if [ -n "${PICKED[$alias_for]:-}" ]; then
-            for ip in $(printf '%s\n' ${PICKED[$alias_for]} | head -n "$PIN_COUNT"); do
-                printf '%s %s\n' "$host" "$ip" >>"$PIN_TMP"
-            done
-            PICKED[$host]="$(printf '%s\n' ${PICKED[$alias_for]} | head -n "$PIN_COUNT" | awk '{printf "%s ", $1}')"
-            RESOLVE_ENTRY[$host]="${host}:${HTTPS_PORT}:$(printf '%s\n' ${PICKED[$host]} | awk '{printf "%s%s", (NR > 1 ? "," : ""), $1}')"
-            USABLE[$host]="${USABLE[$alias_for]:-}"
-            say "[OK] $host -> reusing the ${alias_for} edge: ${PICKED[$alias_for]}"
-            log "pick $host -> ${PICKED[$host]}(aliased from $alias_for)"
-        else
-            say "[!!] $host: no usable $alias_for IP this run - no pin (fallback to DNS)"
-            log "fail $host: nothing to alias from $alias_for, DNS fallback"
+    # Build the (host ip) work list. full mode interleaves every tier and honours
+    # the FRESH_MIN reservation; revalidate mode uses only what is in use now plus
+    # the bounded alternates -- that IS the whole difference between the modes.
+    PAIRS=""
+    PASS_PIN_CAND=0
+    for host in $HOSTS; do
+        [ -n "${HOST_ALIAS[$host]:-}" ] && continue   # inherits another host's IPs
+        if skipped_host "$host"; then
+            SKIP[$host]=1
+            say "[--] $host: skipped this run (give-up window, see GITHUB_ROAD_GIVEUP_AFTER)"
+            continue
         fi
-        continue
+        if [ "$PASS_MODE" = revalidate ]; then
+            cand="$(revalidate_pairs "$host")"
+            PAIRS="${PAIRS}${cand}"$'\n'
+            # Counted from the set actually emitted, never from the config values:
+            # duplicates and invalid addresses make the two differ.
+            PASS_PIN_CAND=$((PASS_PIN_CAND + $(printf '%s\n' "$cand" | awk -v pl="${OLD_PINS[$host]:-}" '
+                BEGIN { n = split(pl, a, " "); for (i = 1; i <= n; i++) pin[a[i]] = 1 }
+                $2 in pin { c++ } END { print c + 0 }')))
+        else
+            PAIRS="${PAIRS}$(pairs_for "$host")"$'\n'
+        fi
+    done
+    CAND_TOTAL="$(printf '%s\n' "$PAIRS" | grep -c '[^[:space:]]' || true)"
+    if [ "$PASS_MODE" = revalidate ]; then
+        # The candidate count is logged BEFORE the probes, not only in the wall
+        # line: if a cheap pass ever turns out slow, the first question is whether
+        # it probed the set it was supposed to probe.
+        log "revalidate: candidates = ${PASS_PIN_CAND} addresses currently in the pin file + $((CAND_TOTAL - PASS_PIN_CAND)) learned-pool alternates (cap GITHUB_ROAD_REVALIDATE_EXTRA=${REVALIDATE_EXTRA}/host); tiers used: pin file + learned pool ONLY -- no api.github.com/meta, no DoH, no local DNS"
+        say "[-] revalidate: ${CAND_TOTAL} candidates (${PASS_PIN_CAND} current pins + $((CAND_TOTAL - PASS_PIN_CAND)) alternates, no discovery tiers)"
     fi
 
-    while read -r h ip ok med gitok; do
-        [ "$h" = "$host" ] || continue
-        if [ "$need_git" = 1 ]; then
-            say "      $host $ip -> served x${ok}/${PROBES} (median ${med}s) git x${gitok}/${GIT_PROBES}"
-        else
-            say "      $host $ip -> served x${ok}/${PROBES} (median ${med}s)"
+
+    RESULTS="$(mktemp "${TMPDIR:-/tmp}/gh-road.XXXXXX")"
+    PIN_DIR="$(dirname "$PIN_FILE")"
+    mkdir -p "$PIN_DIR" 2>/dev/null || { say "[!!] cannot create pin directory: $PIN_DIR"; exit 1; }
+    PIN_TMP="$(mktemp "$PIN_DIR/.gh-pin.XXXXXX")" || { say "[!!] cannot create temp file in $PIN_DIR"; exit 1; }
+    trap 'rm -f "$RESULTS" "$PIN_TMP" "${PIN_TMP}.final"' EXIT
+
+    # PROBE FAN-OUT: bounded with xargs -P (GNU xargs, i.e. Linux, like the rest of
+    # this skill). Unbounded subshells were what made a run take 71 s (58-98 s in the
+    # log): up to 6 hosts x 16 candidates x 7 requests were in flight at once.
+    if [ "$CAND_TOTAL" != 0 ]; then
+        printf '%s\n' "$PAIRS" | xargs -P "$PARALLEL" -d '\n' -I '{}' \
+            bash "${BASH_SOURCE[0]}" --probe-worker '{}' >>"$RESULTS"
+    fi
+    wait
+
+
+    # Report and write the pins per host (same code as the full mode).
+    for host in $HOSTS; do
+        if is_git_host "$host"; then need_git=1; else need_git=0; fi
+
+        # A host inside its give-up window is not probed at all this round, so its
+        # probe counters are not touched; its previous pins still age out normally.
+        if [ -n "${SKIP[$host]:-}" ]; then
+            say "[--] $host: not probed this run (give-up window)"
+            keep_previous_pins "$host" || true
+            continue
         fi
-    done <"$RESULTS"
 
-    best_ok="$(awk -v h="$host" '$1 == h && $3 + 0 > m { m = $3 + 0 } END { print m + 0 }' "$RESULTS")"
-    count_round "$host" "$best_ok"
+        # Hosts that cannot be probed on their own inherit a validated edge.
+        alias_for="${HOST_ALIAS[$host]:-}"
+        if [ -n "$alias_for" ]; then
+            if [ -n "${PICKED[$alias_for]:-}" ]; then
+                for ip in $(printf '%s\n' ${PICKED[$alias_for]} | head -n "$PIN_COUNT"); do
+                    printf '%s %s\n' "$host" "$ip" >>"$PIN_TMP"
+                done
+                PICKED[$host]="$(printf '%s\n' ${PICKED[$alias_for]} | head -n "$PIN_COUNT" | awk '{printf "%s ", $1}')"
+                RESOLVE_ENTRY[$host]="${host}:${HTTPS_PORT}:$(printf '%s\n' ${PICKED[$host]} | awk '{printf "%s%s", (NR > 1 ? "," : ""), $1}')"
+                USABLE[$host]="${USABLE[$alias_for]:-}"
+                say "[OK] $host -> reusing the ${alias_for} edge: ${PICKED[$alias_for]}"
+                log "pick $host -> ${PICKED[$host]}(aliased from $alias_for)"
+            else
+                say "[!!] $host: no usable $alias_for IP this run - no pin (fallback to DNS)"
+                log "fail $host: nothing to alias from $alias_for, DNS fallback"
+            fi
+            continue
+        fi
 
-    # ranked: <key1> <eff_ok> <median> <raw_ok> <ip>
-    #   key1    on a git host the git-endpoint score, so an address that only
-    #           looks healthy on the web root can never outrank one that git
-    #           actually works with, however fast it is; elsewhere the success count
-    #   eff_ok  measured successes + GITHUB_ROAD_PIN_HYSTERESIS for an address that
-    #           is pinned right now: the incumbent keeps first place on an exact
-    #           tie instead of the chosen edge flipping on sampling noise (the log
-    #           showed a different "best" IP on every single run)
-    #   median  median of the successful latencies, ascending -- a mean lets one
-    #           lucky fast sample hide three slow ones
-    #   raw_ok  the unadjusted count; MIN_OK is compared against THIS, so being
-    #           pinned before can never make an unverified address a primary
-    ranked="$(awk -v h="$host" -v git="$need_git" -v cur="${OLD_PINS[$host]:-}" -v hy="$PIN_HYSTERESIS" '
-        $1 != h { next }
+        while read -r h ip ok med gitok cut; do
+            [ "$h" = "$host" ] || continue
+            cut_note=""
+            if [ "${cut:-0}" != 0 ]; then
+                cut_note=" [${cut} sample(s) answered but were cut off by the time budget, not counted]"
+            fi
+            if [ "$need_git" = 1 ]; then
+                say "      $host $ip -> served x${ok}/${PROBES} (median ${med}s) git x${gitok}/${GIT_PROBES}${cut_note}"
+            else
+                say "      $host $ip -> served x${ok}/${PROBES} (median ${med}s)${cut_note}"
+            fi
+        done <"$RESULTS"
+
+        # The one distinction a human needs when this box starts pinning nothing:
+        # did the edges not answer, or did they answer only after burning the whole
+        # budget? Same candidates, opposite diagnosis and opposite fix. One line per
+        # host per pass with the budgets named rather than implied; the per-candidate
+        # counts are in the lines above.
+        budget_cut="$(awk -v h="$host" '$1 == h && $6 + 0 > 0' "$RESULTS" | wc -l)"
+        if [ "$budget_cut" != 0 ]; then
+            say "[!!] $host: $budget_cut candidate(s) answered but consumed the full time budget - treated as unusable"
+            log "note $host: $budget_cut candidate(s) answered but consumed the full time budget (curl exit ${CURL_EXIT_TIMEOUT}; budgets MAX_TIME=${MAX_TIME}s / GIT_MAX_TIME=${GIT_MAX_TIME}s) -> treated as unusable (GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER=${REQUIRE_COMPLETE})"
+        fi
+
+        best_ok="$(awk -v h="$host" '$1 == h && $3 + 0 > m { m = $3 + 0 } END { print m + 0 }' "$RESULTS")"
+        count_round "$host" "$best_ok"
+
+        # ranked: <key1> <eff_ok> <median> <raw_ok> <ip>
+        #   key1    on a git host the git-endpoint score, so an address that only
+        #           looks healthy on the web root can never outrank one that git
+        #           actually works with, however fast it is; elsewhere the success count
+        #   eff_ok  measured successes + GITHUB_ROAD_PIN_HYSTERESIS for an address that
+        #           is pinned right now: the incumbent keeps first place on an exact
+        #           tie instead of the chosen edge flipping on sampling noise (the log
+        #           showed a different "best" IP on every single run)
+        #   median  median of the successful latencies, ascending -- a mean lets one
+        #           lucky fast sample hide three slow ones
+        #   raw_ok  the unadjusted count; MIN_OK is compared against THIS, so being
+        #           pinned before can never make an unverified address a primary
+        ranked="$(awk -v h="$host" -v git="$need_git" -v cur="${OLD_PINS[$host]:-}" -v hy="$PIN_HYSTERESIS" '
+            $1 != h { next }
+            {
+                ok = $3 + 0; med = $4 + 0; gitok = $5 + 0; ip = $2
+                bonus = (index(" " cur " ", " " ip " ") ? hy : 0)
+                printf "%d %d %.3f %d %s\n", (git ? gitok : ok), ok + bonus, med, ok, ip
+            }' "$RESULTS" | sort -k1,1nr -k2,2nr -k3,3n -k4,4nr -k5,5)"
+
+        # A PRIMARY pin needs MIN_OK successes. Anything weaker is only a backup, and
+        # only after the primaries; if nothing is strong enough the previous pins are
+        # kept instead -- an unverified address must never replace a working pin set.
+        prim="$(printf '%s\n' "$ranked" | awk -v m="$MIN_OK" '$4 >= m')"
+        if [ -z "$prim" ]; then
+            keep_previous_pins "$host" || true
+            continue
+        fi
+        prim_kept="$(printf '%s\n' "$prim" | head -n "$PIN_COUNT")"
+        nprim="$(printf '%s\n' "$prim" | grep -c '[^[:space:]]')"
+        nb=0
+        backups=""
+        if [ "$nprim" -lt "$PIN_COUNT" ]; then
+            # backups are addresses that DID answer but with weaker evidence than
+            # MIN_OK; a 0/5 address is not a failover candidate, it is dead.
+            backups="$(printf '%s\n' "$ranked" | awk -v m="$MIN_OK" '$4 >= 1 && $4 < m' | head -n $((PIN_COUNT - nprim)))"
+            [ -n "$backups" ] && nb="$(printf '%s\n' "$backups" | grep -c '[^[:space:]]')"
+        fi
+        chosen="$( { printf '%s\n' "$prim_kept"
+                     [ -n "$backups" ] && printf '%s\n' "$backups"; } | grep '[^[:space:]]' )"
+
+        # This host answers again: forget the outage clock.
+        if [ -n "${HS_FIRST_STALE[$host]:-}" ]; then
+            log "recovered $host: verified again after $(( (NOW - HS_FIRST_STALE[$host]) / SECS_PER_HOUR ))h of staleness"
+            unset "HS_FIRST_STALE[$host]"
+            STATE_DIRTY=1
+        fi
+
         {
-            ok = $3 + 0; med = $4 + 0; gitok = $5 + 0; ip = $2
-            bonus = (index(" " cur " ", " " ip " ") ? hy : 0)
-            printf "%d %d %.3f %d %s\n", (git ? gitok : ok), ok + bonus, med, ok, ip
-        }' "$RESULTS" | sort -k1,1nr -k2,2nr -k3,3n -k4,4nr -k5,5)"
-
-    # A PRIMARY pin needs MIN_OK successes. Anything weaker is only a backup, and
-    # only after the primaries; if nothing is strong enough the previous pins are
-    # kept instead -- an unverified address must never replace a working pin set.
-    prim="$(printf '%s\n' "$ranked" | awk -v m="$MIN_OK" '$4 >= m')"
-    if [ -z "$prim" ]; then
-        keep_previous_pins "$host" || true
-        continue
-    fi
-    prim_kept="$(printf '%s\n' "$prim" | head -n "$PIN_COUNT")"
-    nprim="$(printf '%s\n' "$prim" | grep -c '[^[:space:]]')"
-    nb=0
-    backups=""
-    if [ "$nprim" -lt "$PIN_COUNT" ]; then
-        # backups are addresses that DID answer but with weaker evidence than
-        # MIN_OK; a 0/5 address is not a failover candidate, it is dead.
-        backups="$(printf '%s\n' "$ranked" | awk -v m="$MIN_OK" '$4 >= 1 && $4 < m' | head -n $((PIN_COUNT - nprim)))"
-        [ -n "$backups" ] && nb="$(printf '%s\n' "$backups" | grep -c '[^[:space:]]')"
-    fi
-    chosen="$( { printf '%s\n' "$prim_kept"
-                 [ -n "$backups" ] && printf '%s\n' "$backups"; } | grep '[^[:space:]]' )"
-
-    # This host answers again: forget the outage clock.
-    if [ -n "${HS_FIRST_STALE[$host]:-}" ]; then
-        log "recovered $host: verified again after $(( (NOW - HS_FIRST_STALE[$host]) / SECS_PER_HOUR ))h of staleness"
-        unset "HS_FIRST_STALE[$host]"
-        STATE_DIRTY=1
-    fi
-
-    {
-        printf '%s\n' "$chosen" | while read -r k1 eok med rawok ip; do
-            [ -n "$ip" ] && printf '%s %s\n' "$host" "$ip" >>"$PIN_TMP"
-        done
-    }
-    PICKED[$host]="$(printf '%s\n' "$chosen" | awk '{printf "%s ", $5}')"
-    RESOLVE_ENTRY[$host]="${host}:${HTTPS_PORT}:$(printf '%s\n' "$chosen" | awk '{printf "%s%s", (NR > 1 ? "," : ""), $5}')"
-    USABLE[$host]=1
-    read -r k1 eok pmed pok pip <<<"$(printf '%s\n' "$chosen" | head -n 1)"
-    nkept="$(printf '%s\n' "$chosen" | grep -c '[^[:space:]]')"
-    backup_note=""
-    [ "$nb" -gt 0 ] && backup_note=" (plus $nb unverified backup)"
-    if [ "$need_git" = 1 ]; then
-        say "[OK] $host -> ${nkept} pinned, best-first: ${PICKED[$host]}[best ${pok}/${PROBES} ok, median ${pmed}s, git ${k1}/${GIT_PROBES}]${backup_note}"
-    else
-        say "[OK] $host -> ${nkept} pinned, best-first: ${PICKED[$host]}[best ${pok}/${PROBES} ok, median ${pmed}s]${backup_note}"
-    fi
-    log "pick $host -> ${PICKED[$host]}(best ${pok}/${PROBES}, median ${pmed}s, primaries written $((nkept - nb))/${nprim} eligible, backups $nb)"
-
-    # Only addresses that reached MIN_OK are worth remembering as verified.
-    merge_learned "$host" "$(printf '%s\n' "$prim" | awk '{print $5}' | tr '\n' ' ')"
-
-    if [ "$need_git" = 1 ]; then
-        # NOTE the columns here are the RAW probe results (host ip ok median
-        # gitok), not the ranked table: $3 is the success count, $5 the git score.
-        git_good="$(awk -v h="$host" '$1 == h && $3 >= 1 && $5 >= 1' "$RESULTS" | wc -l)"
-        git_bad="$(awk -v h="$host" '$1 == h && $3 >= 1 && $5 == 0' "$RESULTS" | wc -l)"
-        if [ "$git_good" = 0 ]; then
-            say "[!!] $host: none of the ${git_bad} reachable IP(s) serves the git protocol"
-            say "     pinned for curl/API only; git clone/push will still fail - needs a proxy"
-            log "warn $host: no IP serves the git protocol (HTTP-only pins), git will fail"
-        elif [ "$git_bad" != 0 ]; then
-            say "      $host: $git_bad reachable IP(s) demoted - they answer the web root but not git"
-            log "note $host: demoted $git_bad non-git IP(s), $git_good usable"
+            printf '%s\n' "$chosen" | while read -r k1 eok med rawok ip; do
+                [ -n "$ip" ] && printf '%s %s\n' "$host" "$ip" >>"$PIN_TMP"
+            done
+        }
+        PICKED[$host]="$(printf '%s\n' "$chosen" | awk '{printf "%s ", $5}')"
+        RESOLVE_ENTRY[$host]="${host}:${HTTPS_PORT}:$(printf '%s\n' "$chosen" | awk '{printf "%s%s", (NR > 1 ? "," : ""), $5}')"
+        USABLE[$host]=1
+        read -r k1 eok pmed pok pip <<<"$(printf '%s\n' "$chosen" | head -n 1)"
+        nkept="$(printf '%s\n' "$chosen" | grep -c '[^[:space:]]')"
+        backup_note=""
+        [ "$nb" -gt 0 ] && backup_note=" (plus $nb unverified backup)"
+        if [ "$need_git" = 1 ]; then
+            say "[OK] $host -> ${nkept} pinned, best-first: ${PICKED[$host]}[best ${pok}/${PROBES} ok, median ${pmed}s, git ${k1}/${GIT_PROBES}]${backup_note}"
+        else
+            say "[OK] $host -> ${nkept} pinned, best-first: ${PICKED[$host]}[best ${pok}/${PROBES} ok, median ${pmed}s]${backup_note}"
         fi
+        log "pick $host -> ${PICKED[$host]}(best ${pok}/${PROBES}, median ${pmed}s, primaries written $((nkept - nb))/${nprim} eligible, backups $nb)"
+
+        # Only addresses that reached MIN_OK are worth remembering as verified.
+        merge_learned "$host" "$(printf '%s\n' "$prim" | awk '{print $5}' | tr '\n' ' ')"
+
+        if [ "$need_git" = 1 ]; then
+            # NOTE the columns here are the RAW probe results (host ip ok median
+            # gitok), not the ranked table: $3 is the success count, $5 the git score.
+            git_good="$(awk -v h="$host" '$1 == h && $3 >= 1 && $5 >= 1' "$RESULTS" | wc -l)"
+            git_bad="$(awk -v h="$host" '$1 == h && $3 >= 1 && $5 == 0' "$RESULTS" | wc -l)"
+            if [ "$git_good" = 0 ]; then
+                say "[!!] $host: none of the ${git_bad} reachable IP(s) serves the git protocol"
+                say "     pinned for curl/API only; git clone/push will still fail - needs a proxy"
+                log "warn $host: no IP serves the git protocol (HTTP-only pins), git will fail"
+            elif [ "$git_bad" != 0 ]; then
+                say "      $host: $git_bad reachable IP(s) demoted - they answer the web root but not git"
+                log "note $host: demoted $git_bad non-git IP(s), $git_good usable"
+            fi
+        fi
+    done
+    {
+        printf '# managed by github-road-linux; regenerated by select-github-ip.sh\n'
+        printf '# format: <hostname> <ip>   -- consumed by libpin.so (LD_PRELOAD, in order)\n'
+        printf '# up to GITHUB_ROAD_PIN_COUNT=%s addresses per host, best first: the first is what\n' "$PIN_COUNT"
+        printf '# git talks to, the rest are the client failover list (1 address = no failover)\n'
+        cat "$PIN_TMP"
+    } >"${PIN_TMP}.final"
+    if ! mv -f "${PIN_TMP}.final" "$PIN_FILE"; then
+        say "[!!] failed to update pin file: $PIN_FILE"
+        log "error: failed to replace pin file $PIN_FILE"
+        exit 1
     fi
-done
+    say "[-] pin file updated: $PIN_FILE"
+    log "wrote pin file $PIN_FILE ($(grep -vc '^#' "$PIN_FILE" 2>/dev/null || echo 0) entries)"
 
-{
-    printf '# managed by github-road-linux; regenerated by select-github-ip.sh\n'
-    printf '# format: <hostname> <ip>   -- consumed by libpin.so (LD_PRELOAD, in order)\n'
-    printf '# up to GITHUB_ROAD_PIN_COUNT=%s addresses per host, best first: the first is what\n' "$PIN_COUNT"
-    printf '# git talks to, the rest are the client failover list (1 address = no failover)\n'
-    cat "$PIN_TMP"
-} >"${PIN_TMP}.final"
-if ! mv -f "${PIN_TMP}.final" "$PIN_FILE"; then
-    say "[!!] failed to update pin file: $PIN_FILE"
-    log "error: failed to replace pin file $PIN_FILE"
-    exit 1
+    # Persist what this run verified, so an address discovered through DoH or
+    # api.github.com/meta is not lost the day those stop answering. Best effort: the
+    # pin file above is the critical output.
+    write_learned
+    write_host_state
+
+    # Wall time for every pass: "is it slow?" must be answerable from the log
+    # alone. Baseline for comparison: a full pass measured 253s and 301s at 97
+    # candidate probes (2026-12-01). A full pass -- including one reached by
+    # escalation -- logs the IDENTICAL "run wall" line so old and new logs stay
+    # comparable; only a cheap pass gets a prefix, which is what makes the two
+    # modes separable in one file.
+    local tag=""
+    [ "$PASS_MODE" = revalidate ] && tag="revalidate: "
+    PASS_ELAPSED=$(( $(date +%s) - PASS_START ))
+    log "${tag}run wall ${PASS_ELAPSED}s (candidates probed: $CAND_TOTAL, parallel: $PARALLEL, hosts: $(printf '%s' "$HOSTS" | wc -w), required: $REQUIRED_HOSTS)"
+    say "[-] pass $PASS_NUM ($PASS_MODE): ${PASS_ELAPSED}s wall time, ${CAND_TOTAL} candidates probed"
+    rm -f "$RESULTS" "$PIN_TMP" "${PIN_TMP}.final"
+    return 0
+}
+
+# --- pass 1 -------------------------------------------------------------------
+run_pass "$MODE"
+
+# --- escalation: a cheap check must never become a way to freeze a bad pin -----
+# A revalidation can fail for two different reasons and the cheap pass cannot tell
+# them apart: either the pinned set really is dead, or the ALTERNATE list is
+# itself stale (the learned pool is only 3 days of memory, LEARN_TTL_DAYS). Both
+# need the discovery tiers, so a required host left without a verified address
+# triggers a full selection in this same process, right now -- the host that
+# prompted this is exactly the one whose pin must not be allowed to sit there
+# unverified until the next full tick. No second lock is taken, so this cannot
+# overlap the pass that just finished.
+# Hosts in a give-up window are not escalated: a full pass would skip them too
+# (skipped_host), so escalating would only burn 250s of probes for nothing.
+ESCALATED=""
+if [ "$MODE" = revalidate ]; then
+    MISSING=""
+    for ehost in $REQUIRED_HOSTS; do
+        case " $HOSTS " in *" $ehost "*) ;; *) continue ;; esac
+        [ -n "${SKIP[$ehost]:-}" ] && continue
+        [ -n "${USABLE[$ehost]:-}" ] && continue
+        MISSING="$MISSING $ehost"
+    done
+    if [ -n "$MISSING" ]; then
+        for ehost in $MISSING; do
+            log "escalate: revalidation exhausted for $ehost (the pin-file set plus ${REVALIDATE_EXTRA} alternates produced nothing at MIN_OK=$MIN_OK) -> running a full selection now"
+            say "[!!] escalate: $ehost revalidation exhausted -> full selection now (same process)"
+        done
+        log "escalate: full selection follows in this process (same lock held, no second acquire)"
+        ESCALATED=1
+        run_pass full
+    fi
 fi
-say "[-] pin file updated: $PIN_FILE"
-log "wrote pin file $PIN_FILE ($(grep -vc '^#' "$PIN_FILE" 2>/dev/null || echo 0) entries)"
 
-# Persist what this run verified, so an address discovered through DoH or
-# api.github.com/meta is not lost the day those stop answering. Best effort: the
-# pin file above is the critical output.
-write_learned
-write_host_state
 
 # --- git-only pinning as a second output --------------------------------------
 # http.curloptResolve is the documented way to put CURLOPT_RESOLVE into git config
@@ -1113,6 +1467,9 @@ write_host_state
 # a soft fallback for the shim, while http.curloptResolve is a hard commitment that
 # applies to git in every shell, and an unverified address must not become that
 # (GITHUB_ROAD_MIN_OK exists exactly because a 1/5 pin was dead two hours later).
+# It runs ONCE per process, after the last pass -- with --revalidate plus an
+# escalation there are two passes, and the git config must reflect the final
+# decision, not the cheap one that triggered the escalation.
 GIT_RESOLVE_KEY='http.curloptResolve'
 
 git_ver_ok() { # -> 0 when git exists and is >= GIT_RESOLVE_MIN_VER (2.37)
@@ -1213,9 +1570,10 @@ for host in $HOSTS; do
     log "FAIL $host: no usable pin this run (GITHUB_ROAD_REQUIRED_HOSTS)"
 done
 
-# Wall time on every run: "is it slow?" must be answerable from the log alone.
-# Measured baseline for comparison: 71 s with the old unbounded fan-out.
+# The whole process, for the case where a cheap pass escalated: two passes, one
+# lock. Per-pass costs are in the "run wall" lines above; this line only ties them
+# together so a reader never mistakes an escalated pair for two separate runs.
 ELAPSED=$(( $(date +%s) - START_WALL ))
-log "run wall ${ELAPSED}s (candidates probed: $CAND_TOTAL, parallel: $PARALLEL, hosts: $(printf '%s' "$HOSTS" | wc -w), required: $REQUIRED_HOSTS)"
-say "[-] done: ${ELAPSED}s wall time, ${CAND_TOTAL} candidates probed, exit $HEALTH_RC"
+log "select-github-ip end (pid $$, mode: $MODE, passes: $PASS_NUM, escalated: ${ESCALATED:-no}, total wall ${ELAPSED}s, exit $HEALTH_RC)"
+say "[-] done: ${ELAPSED}s wall time, ${PASS_NUM} pass(es), exit $HEALTH_RC"
 exit "$HEALTH_RC"
