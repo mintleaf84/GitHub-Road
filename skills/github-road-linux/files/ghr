@@ -1,0 +1,146 @@
+#!/bin/sh
+# ghr -- 用 pinned IP 跑一条命令，并在失败时自愈一次。
+#
+#   ghr <命令…>        例: ghr git pull / ghr curl -sI https://github.com
+#   ghr --no-retry …   不重试（只跑一次，把失败原样交出去）
+#   ghr --doctor       打印 status.sh 的体检结果
+#
+# 为什么需要它：#SRC: 本机 ~/.bashrc:5 是 Debian 的 `[ -z "$PS1" ] && return`，已装的
+# shell hook 在第 110-118 行 → cron / CI / agent / 任何 `bash -c` 都不会加载 libpin.so。
+# ghr 不依赖 shell 有没有加载过 hook：它直接把 LD_PRELOAD + GITHUB_ROAD_PIN 套在子命令上。
+#
+# 退出码 = 被包的那条命令的退出码（自愈不改变语义）。
+#
+# 安装位置：install.sh 会把本文件复制到 ~/.local/bin/ghr，并把 __GITHUB_ROAD_FILES_DIR__
+# 替换成这次安装的技能 files/ 目录（这样 ghr 与安装副本绑定，不受 shell hook 指向别处影响）。
+#
+# 环境变量（本脚本读这些；默认值与出处都写在下面的 CONFIG 块里）：
+#   GITHUB_ROAD_HOME              技能 files/ 目录（显式指定时优先级最高）
+#   GITHUB_ROAD_SO                libpin.so 路径（默认 <files>/libpin.so）
+#   GITHUB_ROAD_PIN               pin 文件路径（默认 ~/.hermes/github-pin）
+#   GITHUB_ROAD_SELECT            择优脚本路径（测试/自定义入口）
+#   GITHUB_ROAD_GHR_ATTEMPTS      一条命令最多跑几次，含首次（默认 2 = 失败后自愈一次再试一次）
+#   GITHUB_ROAD_SELECT_LOCK_WAIT  自愈时调用择优脚本，为「已有一个择优在跑」最多再等多久（默认 120 s）
+#   GITHUB_ROAD_GHR_FALLBACK_DIR  以上都找不到技能目录时，最后尝试的位置
+# 本脚本会向被包的命令**设置** GITHUB_ROAD_HOME、GITHUB_ROAD_PIN、LD_PRELOAD；
+# 自愈时调用择优脚本会**设置** GITHUB_ROAD_LOCK_WAIT（等待语义，默认那种「有别的进程
+# 在跑就跳过」对 ghr 没用）并把它只带结论性的 [!!]/[FAIL] 行转给用户。
+set -u
+
+# ============================================================================
+# CONFIG —— 本脚本所有可调参数都在这一块：单位（n = 次数）、#SRC: 出处，以及可覆盖
+# 它的环境变量名。
+# ============================================================================
+# install.sh 安装时替换；从技能目录直接运行时留空，走下面的 $0 推断。
+GHR_FILES_DEFAULT="__GITHUB_ROAD_FILES_DIR__"
+#SRC: install.sh 的默认安装位置（它把技能目录复制/软链到 ~/.claude/skills/<skill>/files），
+#      所以这是「既没有显式 GITHUB_ROAD_HOME、也不是被 install 写死的那份」时的最后一条路。
+GHR_FALLBACK_DIR="${GITHUB_ROAD_GHR_FALLBACK_DIR:-$HOME/.claude/skills/github-road-linux/files}"
+#SRC: 封锁在分钟级抖动（10:20 失败、10:47 正常）+ 两 IP 列表会自动失败转移，所以
+#      「重选一次再试一次」在这类网络上是有效的；单轮择优实测 71s（改预算后 228-292s），
+#      一次命令包装里只值得重试一次。ATTEMPTS 含首次，2 = 失败后重试一次；--no-retry = 1。
+ATTEMPTS="${GITHUB_ROAD_GHR_ATTEMPTS:-2}"   # n 次（含首次）
+#SRC: 择优脚本（select-github-ip.sh）的默认行为是「已有择优在跑就跳过并退出 0」—— 那是
+#      给 cron/daemon 用的，调度器绝不能把一轮一轮堆起来。ghr 要的是「现在就重选」，所以
+#      这里**显式**要等待语义。120s 是故意的值：一轮择优在退化链路上实测 228-292s
+#      （见 select-github-ip.sh 的成本注释），等满最坏情况会把用户的那条命令挂住 5 分钟；
+#      120s 足够覆盖链路正常时的一轮，等不到就明确说「本次没有重新择优」（见
+#      LOCK_BUSY_TOKEN），不装作重试过了。
+SELECT_LOCK_WAIT="${GITHUB_ROAD_SELECT_LOCK_WAIT:-120}"   # s，为上一个择优进程让路的上限
+# 与 select-github-ip.sh 里的同名常数是同一个字符串：lock 忙时 select 退出码仍是 0，
+# 只有消息里带这个标记，所以只能靠它判断「这次到底有没有重选」。两边要一起改。
+LOCK_BUSY_TOKEN="lock-busy"
+
+ghr_usage() {
+    printf '%s\n' "usage: ghr [--no-retry] <命令…> | ghr --doctor"
+}
+
+ghr_files_dir() {
+    # 顺序：显式 GITHUB_ROAD_HOME → 安装时写死的路径 → 自己所在目录（从技能目录直接跑）
+    #        → 已知安装位置。
+    if [ -n "${GITHUB_ROAD_HOME:-}" ] && [ -f "$GITHUB_ROAD_HOME/gh-road-env.sh" ]; then
+        printf '%s' "$GITHUB_ROAD_HOME"; return 0
+    fi
+    if [ -n "$GHR_FILES_DEFAULT" ] && [ -f "$GHR_FILES_DEFAULT/gh-road-env.sh" ]; then
+        printf '%s' "$GHR_FILES_DEFAULT"; return 0
+    fi
+    d="$(cd "$(dirname "$0")" 2>/dev/null && pwd)" || d=""
+    if [ -n "$d" ] && [ -f "$d/gh-road-env.sh" ]; then printf '%s' "$d"; return 0; fi
+    for c in "$GHR_FALLBACK_DIR"; do
+        [ -f "$c/gh-road-env.sh" ] && { printf '%s' "$c"; return 0; }
+    done
+    return 1
+}
+
+case "${1:-}" in
+    -h|--help) ghr_usage; exit 0 ;;
+    --doctor)
+        d="$(ghr_files_dir)" || { printf 'ghr: 找不到技能目录（重装：bash <files>/install.sh）\n' >&2; exit 1; }
+        sh "$d/status.sh"; exit $? ;;
+esac
+case "${1:-}" in
+    # 「不重试」= 把尝试次数改成 1，用同一个参数表达（见 CONFIG 的 ATTEMPTS）。
+    --no-retry) ATTEMPTS=1; shift ;;
+esac
+if [ "$#" = 0 ]; then ghr_usage; exit 2; fi
+
+DIR="$(ghr_files_dir)" || { printf 'ghr: 找不到技能目录（重装：bash <files>/install.sh）\n' >&2; exit 1; }
+# SO / PIN / HOME 是 DERIVED：要先把技能目录解析出来（ghr_files_dir）才知道路径，
+# 所以它们不在 CONFIG 里；环境变量名与 status.sh / select-github-ip.sh 完全一致。
+SO="${GITHUB_ROAD_SO:-$DIR/libpin.so}"
+export GITHUB_ROAD_PIN="${GITHUB_ROAD_PIN:-$HOME/.hermes/github-pin}"
+export GITHUB_ROAD_HOME="$DIR"
+# 只在 .so 真存在时才设 LD_PRELOAD：设一个不存在的文件只会得到一个「静默失效」的环境。
+if [ -f "$SO" ]; then
+    case ":${LD_PRELOAD:-}:" in
+        *":$SO:"*) : ;;
+        *) LD_PRELOAD="$SO${LD_PRELOAD:+:$LD_PRELOAD}"; export LD_PRELOAD ;;
+    esac
+else
+    printf 'ghr: 没有 %s（先跑 install.sh），本次不拦截解析\n' "$SO" >&2
+fi
+
+run() { "$@"; }   # 用函数包住，避免 set -u 下 "$@" 为空时语义不清
+
+# 重选一次，并把「这次到底有没有重选」说清楚。
+# 关键点：select 在锁被占用时**退出 0**（那是给 cron/daemon 的正确行为），所以退出码
+# 分不出「重选过」和「没重选」，只能核它消息里的 LOCK_BUSY_TOKEN。核到就明说，
+# 绝不装作重选过。等待语义要**显式**要（GITHUB_ROAD_LOCK_WAIT），默认的「跳过」对 ghr
+# 没有意义 —— 见 CONFIG 的 SELECT_LOCK_WAIT。
+# select 只转发问题行（[!!] / [FAIL]）：探测明细在 $GITHUB_ROAD_LOG 里，ghr 不该刷屏。
+heal_select() {
+    sel=""
+    sel="$(mktemp "${TMPDIR:-/tmp}/ghr-select.XXXXXX" 2>/dev/null)" || sel=""
+    # select-github-ip.sh 是 bash 脚本（用了关联数组），必须用 bash 跑，不能用 sh。
+    if [ -z "$sel" ]; then
+        GITHUB_ROAD_LOCK_WAIT="$SELECT_LOCK_WAIT" /bin/bash "${GITHUB_ROAD_SELECT:-$DIR/select-github-ip.sh}" >&2
+        return $?
+    fi
+    GITHUB_ROAD_LOCK_WAIT="$SELECT_LOCK_WAIT" /bin/bash "${GITHUB_ROAD_SELECT:-$DIR/select-github-ip.sh}" >"$sel" 2>&1
+    rc=$?
+    grep -E '^\[(!!|FAIL)\]' "$sel" >&2 || true
+    if grep -qiF "$LOCK_BUSY_TOKEN" "$sel"; then
+        printf 'ghr: 注意：本次**没有**重新择优（已有一个择优进程在跑，等了 %ss 仍没拿到锁）。\n' "$SELECT_LOCK_WAIT" >&2
+        printf '     下面的重试用的还是现有的 pin；要真的重选，等那个进程结束后再跑一次。\n' >&2
+    elif [ "$rc" != 0 ]; then
+        printf 'ghr: 择优脚本失败(exit %s)，下面的重试用的是现有的 pin。\n' "$rc" >&2
+    fi
+    rm -f "$sel"
+    return $rc
+}
+
+# 最多跑 ATTEMPTS 次（含首次；默认 2 = 失败后自愈一次再试一次）。--no-retry 就是把
+# 这个数改成 1，不再另设一个「要不要重试」的开关。
+attempt=1
+run "$@"
+st=$?
+while [ "$st" != 0 ] && [ "$attempt" -lt "$ATTEMPTS" ]; do
+    # 失败 → 确认调度器在跑 + 重选一次 IP，再试一次（#SRC 与理由见 CONFIG 的 ATTEMPTS）。
+    printf 'ghr: 命令失败(exit %s)，自愈一次后重试…\n' "$st" >&2
+    sh "$DIR/ensure-running.sh" >&2 || true
+    heal_select || true
+    run "$@"
+    st=$?
+    attempt=$((attempt + 1))
+done
+exit "$st"
