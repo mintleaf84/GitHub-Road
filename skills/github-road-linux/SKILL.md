@@ -109,10 +109,12 @@ GITHUB_ROAD_PROXY_PORT                 本地代理端口（默认 18080，只�
   择优侧同类坑已经修掉：早先 `probe()` 只看 `http_code`/`content-type`，**把 curl 的退出码丢掉**，于是一个被 `--max-time` 掐断的响应也算"成功"——日志里就有 `pick … (best 5/5, median 10.002s)`（上限正是 10 s），两小时后那三个 IP 全部实测超时。现在要求**传输在预算内完整结束**（curl 28 记为"用完预算"，不计入可用，并写一行 `note … consumed the full time budget …`），`GITHUB_ROAD_REQUIRE_COMPLETE_TRANSFER=0` 可退回旧行为。注意两点：判定变严只会让升级/换 IP 更勤，被拒的候选照样已经花掉那 10 s；`head -c` 故意截断 git 探测导致的 curl 23 是**允许**的（否则每台健康的 git 边缘都会被误判坏）。
 - **完整择优追不上分钟级抖动**（一轮实测 222-353 s / 94-97 个候选），所以自愈分成两档：便宜复验只查"正在用的地址"（70-97 s），完整档负责发现新地址。这仍然只是**缓解**：便宜档只在已知的地址里换，如果整批候选都被封，它只会升级成一次完整档然后照样选不出来。别指望"选到的 IP 一直好"——真正保命的是多 IP 深度 + shim 追加真实 DNS + 需要时的代理层。
 - **gh / Go 程序 shim 拦不到**（实测：把 `api.github.com` pin 成黑洞，curl 000 而 `gh api` 仍 200）。要覆盖它们只有代理模式。`dig`/`nslookup` 同理，别用它们判断成败。
-- **只验 `upload-pack`（fetch）不验 `receive-pack`（push）**：公开仓库对匿名 push 一律 401，加这条会把所有候选判坏。push 是否真的好，用 `fix-now.sh`/`ghr git push` 验。
+- **只验 `upload-pack`（fetch）不验 `receive-pack`（push）**：公开仓库对匿名 push 一律 401，加这条会把所有候选判坏。push 这条路径**实测可用**（2026-12-01 20:2x，`git push --dry-run` 对私有仓库成功报出 `* [new branch]`，未改动远端），但它不在探测里，所以真出问题时用 `fix-now.sh` / `ghr git push` 复现。
+- **一次升级式择优里有个短暂的偏差窗**：一个进程内若便宜档先重写了 pin、随后升级成完整档，那么到完整档结束（实测约 2 分钟）之前，`git` 用的 `http.curloptResolve` 还是上一轮的旧列表（两端只在每轮结束时一起更新）。旧列表是上一轮验证过的，实测期间 `git` 仍正常，但读 `~/.hermes/github-pin` 与 `git config` 对不上时，先看时间戳再看内容。
 - **探测依赖两个公开仓库**（`git/git` 的 raw 文件、`octocat/Hello-World` 的 tarball）。它们改名会让对应主机"探测全失败 → 不 pin"，这是**失效安全**方向，恢复要改 `HOST_PROBE` 或用 `GITHUB_ROAD_HOSTS` 去掉该主机。
 - **SSH 推送（22/443）无法用本方案修复**：这类网络对 GitHub 的 SSH 端口整体超时/重置，与换 IP 无关。请改用 HTTPS 远端；`ssh.github.com:443` 是另一条路，本机能握手但**是否穿过本地中间盒未验证**。
 - **代理模式默认关闭**：只绑 127.0.0.1；TLS 走 CONNECT 隧道（它看不到明文），但**别把凭据放进经代理的明文 HTTP URL**；第三方镜像另有信任与大小限制。
+- **别拿域名根路径当探针**（实测）：`https://raw.githubusercontent.com/` 与 `objects.githubusercontent.com/` 根路径分别返回 `000` / `404`，`codeload.github.com/` 返回 `301`——这些都不是故障，它们本来就不服务根路径（真实路径分别是文件路径、对象路径、`/<owner>/<repo>/tar.gz/...`）。要人肉验证就用 `git ls-remote`、`curl -w '%{remote_ip}'` 或 `sh files/status.sh`。
 - **本机没有 cron 守护进程**：crontab 条目装了也不执行（技能会检测并改走 daemon）。`ps -o etimes=` 在这类容器里恒返回 `4294967295`，所以 `status.sh` 的运行时长来自 pidfile/日志心跳并标出来源，不信 `ps`。
 - 若运营商升级为对 `github.com` 全量封锁（所有 IP 全 reset）：会保留旧 pin 并标 stale，然后需要代理层或更新候选池（把可用 IP 追加进 `~/.hermes/github-candidates` 即可，不必改脚本）。
 
