@@ -185,10 +185,28 @@ chmod 755 "$WORK/fake-select.sh"
 # ---- 小工具 -------------------------------------------------------------------
 count_in() { grep -c -- "$1" "$2" 2>/dev/null || true; }   # 不匹配时 grep 返回 1，别让它中断测试
 daemon_count() { our_daemons | grep -c . || true; }
-assert_daemons() { # $1 = 期望数量；等它稳定（并发启动时会有短暂的 0/2）
-    n=0
-    while [ "$n" -lt 30 ] && [ "$(daemon_count)" != "$1" ]; do sleep 0.1; n=$((n + 1)); done
-    [ "$(daemon_count)" = "$1" ]
+assert_daemons() { # $1 = 期望数量；等它**稳定**（并发启动时会有短暂的 0/2）
+    #SRC: 本机实测（2026-12-01）：单次读取会假失败——7 次跑里 flake 过 1 次
+    #      （"re-exec 后出现了多个 daemon"），保留的日志里其实只有一个 pid。原因是
+    #      daemon 自我 re-exec 的那一瞬间 /proc/<pid>/cmdline 会读到空 argv，
+    #      daemon_count 因此短暂读到 0/2。单次判定 = 把一次采样当事实（违反
+    #      ANTI_OVERFIT_RULES.md：证据要可复现）。改成要求连续 STABLE_READS 次读到
+    #      期望值才算通过。
+    # dimless: STABLE_READS=3 -> 连续覆盖 2 个采样间隔（2×0.1s），比"读到空 argv"那一次
+    #      采样长；MAX_READS=60 是原来 30 的两倍，因为多了「连续」这个条件，窗口要能
+    #      容纳一次不稳定的读数再补上 STABLE_READS 次稳定读数（上限 6s，与原来同量级）。
+    local want="$1" n=0 streak=0 need=3 max_reads=60
+    while [ "$n" -lt "$max_reads" ]; do
+        if [ "$(daemon_count)" = "$want" ]; then
+            streak=$((streak + 1))
+            [ "$streak" -ge "$need" ] && return 0
+        else
+            streak=0
+        fi
+        sleep 0.1
+        n=$((n + 1))
+    done
+    return 1
 }
 wait_for_daemon() { # 扫到 daemon 的 pid 为止（最多 ~3s）；/proc 的读取在进程 exec 的
     # 一瞬间可能读到空 argv（daemon re-exec 时就有这一刻），所以先等一下再判定。
