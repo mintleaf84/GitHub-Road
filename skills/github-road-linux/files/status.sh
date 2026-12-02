@@ -4,6 +4,9 @@
 # 只读：不启动任何东西、不写任何文件、不改任何配置（可以放心在别的脚本里跑）。
 # 输出是稳定的 [section] key=value 行，方便机器判断；每行问题后面跟一条修法。
 # 退出码：0 = 调度器在跑且 pin 不旧；1 = 调度器不在，或 pin 比 STALE_FACTOR×周期还旧。
+# 「调度器」有两种，两种都算：常驻 daemon（pidfile + 日志心跳），或 crontab 两档日程
+# （marker 块 + 块里的脚本就是本目录 + 日志窗口里有近期轮次）。哪一档都不成立才报
+# NO SCHEDULER，并且要指出缺的是哪一条。所有周期都带来源（src=…），不打印猜出来的阈值。
 #
 #SRC: 本机实测（2026-12-01）：daemon 在 2026-10-30 05:52 无声死掉、lock 里留着死 pid
 #      14063，日志空窗 32 天没人发现 → 必须有「调度器是否在跑 / 上次心跳」这一段。
@@ -38,9 +41,24 @@ LOCK="${GITHUB_ROAD_DAEMON_LOCK:-$HOME/.hermes/.github-road-daemon.lock}"
 # 否则「一致性检查」比对的就不是同一份文件。
 RESOLVE_LIST="${GITHUB_ROAD_GIT_RESOLVE_LIST:-$HOME/.hermes/github-road-git-resolve.list}"
 SO="${GITHUB_ROAD_SO:-$HERE/libpin.so}"
-#SRC: 900s 与 github-road-daemon.sh 的默认周期一致（封锁分钟级抖动、单轮 71s）。
-#      这里只是「lock 里没有周期可读时」的兜底显示值；真实周期优先取 lock。
-INTERVAL_FALLBACK="${GITHUB_ROAD_INTERVAL:-900}"       # s
+# 周期的**唯一主人是 github-road-daemon.sh 的 CONFIG**（「周期默认只有一个主人」）。
+# 这里以前写死 900：那份默认已改成「便宜复核 300s / 完整择优每 6 tick」，于是本文件的
+# 判旧阈值停在上一代 —— 本机 2026-12-03 实测：cron 每 300s 跑一次，而 pin 年龄 25 分钟
+# 仍被判「不旧」。现在按名字去那份 CONFIG 里取；取不到就明确说取不到并退回 900，
+# 而不是假装知道。来源记在 INTERVAL_SRC，输出里会打印（与 age-src= 同一套做法）。
+DAEMON_SH="$HERE/github-road-daemon.sh"
+# 从 daemon 的 CONFIG 行（INTERVAL="${GITHUB_ROAD_INTERVAL:-300}"）里取那个默认数。
+# 认的是「变量名 + :-默认」这个形状，不认具体数字，也不复制它。
+daemon_default_interval() {
+    [ -f "$DAEMON_SH" ] || return 1
+    sed -n 's/^INTERVAL="\${GITHUB_ROAD_INTERVAL:-\([0-9]*\)}".*/\1/p' "$DAEMON_SH" | head -n 1
+}
+DAEMON_INTERVAL_DEFAULT="$(daemon_default_interval || true)"
+case "$DAEMON_INTERVAL_DEFAULT" in ''|*[!0-9]*) DAEMON_INTERVAL_DEFAULT="" ;; esac
+INTERVAL_FALLBACK="${GITHUB_ROAD_INTERVAL:-${DAEMON_INTERVAL_DEFAULT:-900}}"   # s
+# dimless: 这个 900 只在「daemon 的 CONFIG 读不到」时兜底，读到了就用它，见上面 #SRC。
+INTERVAL_SRC="env:GITHUB_ROAD_INTERVAL"
+[ -n "${GITHUB_ROAD_INTERVAL:-}" ] || INTERVAL_SRC="${DAEMON_INTERVAL_DEFAULT:+github-road-daemon.sh:CONFIG}${DAEMON_INTERVAL_DEFAULT:-+fallback-900}"
 #SRC: 2×周期 的判旧口径：允许漏一轮（单轮择优实测 71s，机器忙时会拖慢），不允许漏两轮。
 STALE_FACTOR="${GITHUB_ROAD_STATUS_STALE_FACTOR:-2}"   # n ×周期
 #SRC: 日志窗口 200 行：实测每轮 select 在日志里约 10 行（347 行 / 44 轮 ≈ 8 行），
@@ -75,7 +93,7 @@ case "$ENS_OUT" in
     *"ok running pid="*)
         DAEMON_PID="$(printf '%s' "$ENS_OUT" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
         iv="$(printf '%s' "$ENS_OUT" | sed -n 's/.*interval=\([0-9]*\).*/\1/p')"
-        [ -n "$iv" ] && INTERVAL="$iv"
+        [ -n "$iv" ] && { INTERVAL="$iv"; INTERVAL_SRC="lock:ensure-running"; }
         ;;
 esac
 
@@ -98,6 +116,36 @@ FULL_PERIOD=""
 
 # 日志里最后一条 [daemon] alive 心跳（daemon 每轮都会写 t=<epoch>）。
 heartbeat_line() { grep -a '\[daemon\] alive' "$LOG_FILE" 2>/dev/null | tail -n 1; }
+
+# ---- 1b. cron 这一路的证据：安装块 + 块指向本目录 + 日志里的近期轮次 ----------------
+#SRC: 本机实测（2026-12-03）：install.sh 检测到 crond 时**故意不起 daemon**（它自己说
+#      「这种机器上不需要常驻 daemon」），而这一段过去只测 daemon pidfile —— 于是在 cron
+#      明明在跑（日志里 02:33:01 有完整一轮 mode=full）的机器上照样打 NO SCHEDULER 并
+#      exit 1，括号里还印一句与实际计数无关的固定话。判据必须与 install.sh 的决策一致：
+#      (1) crontab 里有本安装的 marker 块；(2) 块里跑的脚本就是本目录 —— 换过安装路径时
+#      旧块不算证据（本机今天就同时存在两份安装）；(3) 日志窗口里有近期轮次。
+#      三者缺一才叫没有调度器，并且要说清缺的是哪一样。
+CRON_MARKER='# >>> github-road-linux >>>'      # 与 install.sh / uninstall.sh 同一个字符串
+cron_block() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    crontab -l 2>/dev/null | awk -v b="$CRON_MARKER" '
+        $0 == b { inb = 1; next }
+        inb && /<<< github-road-linux <<</ { exit }
+        inb { print }'
+}
+# 便宜复核那一行的调度字段 -> 周期（分钟）。只认两种写法：*/N 与逗号分钟表（如 3,33）。
+# 解析不出来就返回空，调用方必须明说「周期推不出来」，不能拿猜的数当阈值。
+cron_cheap_minutes() {
+    cron_block | grep -- '--revalidate' | head -n 1 | awk '{
+        f = $1
+        if (f ~ /^\*\/[0-9]+$/)            { print substr(f, 3) + 0 }
+        else if (f ~ /^[0-9]+(,[0-9]+)+$/) { n = split(f, m, ","); if (n >= 2) { d = m[2] - m[1]; print (d > 0 ? d : int(60 / n)) } }
+    }'
+}
+# 最近一轮择优（start 或 end 都算：start 还能抓到「跑起来了但挂住」那种）。
+last_round_line() { grep -a 'select-github-ip ' "$LOG_FILE" 2>/dev/null | tail -n 1; }
+# 日志行前缀是 "<date> <time>"，转成 epoch；转不动就返回空（不猜时间）。
+line_epoch() { date -d "$(printf '%s' "${1:-}" | awk '{ print $1 " " $2 }')" +%s 2>/dev/null || true; }
 
 # daemon 的年龄：按可信度从高到低取第一个能用的来源，并把来源标出来。
 # 绝不把不可信的数当年龄打印（见 CONFIG 的 AGE_SENTINEL）。
@@ -154,9 +202,49 @@ if [ -n "$DAEMON_PID" ]; then
         say "[scheduler] !! 日志文件不存在: $LOG_FILE"
     fi
 else
-    say "[scheduler] NO SCHEDULER — 修法: sh $HERE/ensure-running.sh"
-    say "[scheduler]   (cron 也不在跑: $(ps -e 2>/dev/null | grep -icE '[c]rond?$') 个 cron 进程；本机实测就是这样)"
-    BAD=1
+    # 没有 daemon 不等于没有调度器：先查 cron 这一路（判据与出处见上面 #SRC）。
+    CRON_LINES="$(cron_block)"
+    CRON_BLOCK_DIR=""
+    if [ -n "$CRON_LINES" ]; then
+        CRON_BLOCK_DIR="$(printf '%s\n' "$CRON_LINES" | grep -o "[^'\"]*select-github-ip\.sh" | head -n 1)"
+    fi
+    if [ -n "$CRON_LINES" ] && printf '%s\n' "$CRON_LINES" | grep -qF "$HERE/select-github-ip.sh"; then
+        mins="$(cron_cheap_minutes)"
+        case "$mins" in ''|*[!0-9]*) mins="" ;; esac
+        if [ -n "$mins" ]; then
+            INTERVAL=$(( mins * 60 )); INTERVAL_SRC="crontab:调度字段(${mins}m)"
+        else
+            INTERVAL_SRC="$INTERVAL_SRC + crontab 字段解析不出周期"
+        fi
+        rl="$(last_round_line)"
+        ra="$(line_epoch "$rl")"
+        case "$ra" in ''|*[!0-9]*) ra="" ;; esac
+        [ -n "$ra" ] && ra=$(( $(now) - ra ))
+        if [ -z "$rl" ]; then
+            say "[scheduler] !! cron 装着（每 ${INTERVAL}s 一档，src=${INTERVAL_SRC}），但日志窗口里没有一轮择优 -> 调度器没在干活"
+            say "[scheduler]   修法: 先确认 crond 在跑（service crond status / systemctl status crond），再 bash $HERE/fix-now.sh 手工跑一轮"
+            BAD=1
+        elif [ -z "$ra" ]; then
+            say "[scheduler] !! 日志里最近一轮的时间戳读不出（不猜）: $rl"
+            BAD=1
+        elif [ "$ra" -le $(( STALE_FACTOR * INTERVAL )) ]; then
+            say "[scheduler] OK via cron — crontab 块指向本目录（$HERE），不需要常驻 daemon"
+            say "[scheduler]   便宜复核周期 ${INTERVAL}s(src=${INTERVAL_SRC})；距上一轮 ${ra}s（阈值 ${STALE_FACTOR}×${INTERVAL}s）"
+            say "[scheduler]   最近一轮: $(printf '%s' "$rl" | cut -c1-110)"
+        else
+            say "[scheduler] !! crontab 装着但没在跑：最近一轮距今 ${ra}s（阈值 ${STALE_FACTOR}×${INTERVAL}s，src=${INTERVAL_SRC}）"
+            say "[scheduler]   修法: 确认 crond 在跑（service crond status），再 bash $HERE/fix-now.sh 手工跑一轮，看是不是 cron 条目没被触发"
+            BAD=1
+        fi
+    elif [ -n "$CRON_LINES" ]; then
+        say "[scheduler] !! crontab 里有 github-road 块，但它跑的是 $CRON_BLOCK_DIR —— 不是本目录（$HERE）"
+        say "[scheduler]   旧安装留下的块不能证明本安装活着 -> 修法: bash $HERE/uninstall.sh 清掉，再 bash $HERE/install.sh"
+        BAD=1
+    else
+        say "[scheduler] NO SCHEDULER — 没有 daemon，crontab 里也没有本安装的块（marker: $CRON_MARKER）"
+        say "[scheduler]   修法: bash $HERE/install.sh（有 crond 就走 cron 两档），或 sh $HERE/ensure-running.sh（起 daemon）"
+        BAD=1
+    fi
 fi
 
 # ---- 2. pin 文件：年龄 + 每台主机几条 + 深度 ---------------------------------------

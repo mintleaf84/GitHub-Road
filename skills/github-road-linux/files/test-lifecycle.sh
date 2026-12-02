@@ -68,6 +68,10 @@ trap on_exit EXIT INT TERM
 export HOME="$(mktemp -d "$WORK/home.XXXXXX")"
 HOME_REAL_TEST="$HOME"
 mkdir -p "$HOME/.hermes" "$HOME/.local/bin"
+# 调用方环境里可能已经有 LD_PRELOAD（这台节点上跑测试的 shell 就带着旧安装的 libpin.so）。
+# 本文件多处断言问的是「hook / gh-road-env.sh 有没有把它设上」，所以测试进程必须从空开始；
+# 个别地方另外写了 env -u LD_PRELOAD，是因为那几条的语义就系在这个变量上，要显眼。
+unset LD_PRELOAD
 
 export GITHUB_ROAD_PIN="$HOME/.hermes/github-pin"
 export GITHUB_ROAD_LOG="$HOME/.hermes/github-road.log"
@@ -255,22 +259,26 @@ grep -qF "PATH=\"$HOME/.local/bin" "$HOME/.bashrc" || die "bashrc hook 里没有
 pass "install #1: 安装 ghr 并带上技能目录；PATH 由 hook 自己判重"
 
 # 真实修复：非交互 bash 因为 PS1 守卫拿不到 shim；source ~/.profile 必须能拿到
-if bash -c '. "$HOME/.bashrc" >/dev/null 2>&1; [ -n "${LD_PRELOAD:-}" ]'; then
+#SRC: 这三处探针都必须从「LD_PRELOAD 为空」开始，否则测的是调用方的环境而不是 hook。
+#      本机实测（2026-12-03）：跑测试的 shell 本身带着一条 LD_PRELOAD（旧安装留下的
+#      libpin.so），于是 [ -n "$LD_PRELOAD" ] 恒真 —— 「非交互 bash 竟然加载了 shim」
+#      在 CentOS 节点上是假失败。判据是 hook，不是 inherited 值。
+if env -u LD_PRELOAD bash -c '. "$HOME/.bashrc" >/dev/null 2>&1; [ -n "${LD_PRELOAD:-}" ]'; then
     die "非交互 bash 竟然加载了 shim（测试的 PS1 守卫没生效？）"
 fi
-LP_SH="$(sh -c '. "$HOME/.profile" >/dev/null 2>&1; printf "%s" "${LD_PRELOAD:-}"')"
+LP_SH="$(env -u LD_PRELOAD sh -c '. "$HOME/.profile" >/dev/null 2>&1; printf "%s" "${LD_PRELOAD:-}"')"
 case "$LP_SH" in
     *libpin.so*) pass "~/.profile 的 hook 在非交互 sh 里也能激活 shim（.bashrc 的守卫挡住了那条路）" ;;
     *) die "source ~/.profile 后 LD_PRELOAD 仍为空" ;;
 esac
 
 # gh-road-env.sh：能被最普通的 sh source；.so 不存在时**不**激活（旧版会静默失效）
-LP2="$(cd "$HERE" && sh -c '. ./gh-road-env.sh >/dev/null 2>&1; printf "%s" "${LD_PRELOAD:-}"')"
+LP2="$(cd "$HERE" && env -u LD_PRELOAD sh -c '. ./gh-road-env.sh >/dev/null 2>&1; printf "%s" "${LD_PRELOAD:-}"')"
 case "$LP2" in
     *libpin.so*) : ;;
     *) die "gh-road-env.sh 在 sh 里（cwd 就是 files/ 的用法）没有激活" ;;
 esac
-LP3="$(cd "$HERE" && GITHUB_ROAD_SO="$WORK/nope.so" sh -c '. ./gh-road-env.sh 2>/dev/null || printf "rc!=0"; printf "|LD=[%s]" "${LD_PRELOAD:-}"')"
+LP3="$(cd "$HERE" && GITHUB_ROAD_SO="$WORK/nope.so" env -u LD_PRELOAD sh -c '. ./gh-road-env.sh 2>/dev/null || printf "rc!=0"; printf "|LD=[%s]" "${LD_PRELOAD:-}"')"
 case "$LP3" in
     'rc!=0|LD=[]') : ;;
     *) die "libpin.so 不存在时 gh-road-env.sh 竟然还是激活了（或没报错）: $LP3" ;;
@@ -397,16 +405,57 @@ fi
 pass "status.sh: 调度器 / pin 每主机条目数 / depth 警告 / stale / shim 状态 / 按 action token 计数"
 
 # 没有调度器 -> 非 0，并且明确说「跑 ensure-running.sh」；同时验证 status 只读
+# 注意这里必须同时没有 daemon **和**没有 crontab 块：2026-12-03 起，cron 两档也算调度器
+# （install.sh 检测到 crond 时故意不起 daemon），所以只剩「没有 daemon」已经不构成证据。
 p="$(wait_for_daemon)" || die "这里应该有一个在跑的 daemon"
 kill -TERM "$p"; wait_dead "$p" || die "daemon 没退出"
 printf '' >"$HOME/.hermes/.github-road-daemon.lock"
+cp "$CRON_DB" "$WORK/cron.with-block"          # 给后面的用例留一份「有块」的现场
+cp "$WORK/cron.orig" "$CRON_DB"                # 只留无关条目，构造「两条路都没有」
 snap_before="$(find "$HOME/.hermes" -printf '%p %s %T@\n' 2>/dev/null | sort | cksum)"
 sh "$HERE/status.sh" >"$WORK/st_nosched" 2>&1 && die "没有调度器时 status.sh 应该非 0 退出"
 grep -qiF 'NO SCHEDULER' "$WORK/st_nosched" || die "没有 NO SCHEDULER 提示"
 grep -qF "sh $HERE/ensure-running.sh" "$WORK/st_nosched" || die "没有给出可执行的修法"
 snap_after="$(find "$HOME/.hermes" -printf '%p %s %T@\n' 2>/dev/null | sort | cksum)"
 [ "$snap_before" = "$snap_after" ] || die "status.sh 写了东西（不是只读）"
-pass "status.sh: 无调度器 -> 非 0 + 修法；且完全只读"
+pass "status.sh: 无 daemon 且无 crontab 块 -> 非 0 + 修法；且完全只读"
+
+# ---------------------------------------------------------------------------
+# 5b. cron 也算调度器（本机 2026-12-03 的真实形态：crond 在跑、没有 daemon）
+# SRC: 那天本机 status.sh 在 cron 明明跑完一整轮（日志 02:33:01 mode=full）的机器上打
+#      NO SCHEDULER 并 exit 1。这三条用例分别钉住它的三个判据：块在不在、块指向谁、
+#      日志里有没有近期轮次。
+# ---------------------------------------------------------------------------
+# 用例 a：块指向本目录 + 日志有近期轮次 -> 必须判 OK（旧版在这里就是那条假 NO SCHEDULER）
+cat >"$CRON_DB" <<EOC
+* * * * * pidof sshd > /dev/null || /etc/init.d/ssh start
+# >>> github-road-linux >>>
+*/1 * * * * GITHUB_ROAD_PIN='$GITHUB_ROAD_PIN' /bin/bash '$HERE/select-github-ip.sh' --revalidate >/dev/null 2>&1
+3,33 * * * * GITHUB_ROAD_PIN='$GITHUB_ROAD_PIN' /bin/bash '$HERE/select-github-ip.sh' >/dev/null 2>&1
+# <<< github-road-linux <<<
+EOC
+refresh_pin                       # 写一份新 pin + 新日志轮次（时间戳是「现在」）
+sh "$HERE/status.sh" >"$WORK/st_cron_ok" 2>&1 && rc_cron=0 || rc_cron=1
+[ "$rc_cron" = 0 ] || die "cron 在跑（块指向本目录 + 日志有近期轮次）时 status.sh 不该报错，见 st_cron_ok"
+grep -qF '[scheduler] OK via cron' "$WORK/st_cron_ok" || die "没有把 cron 这一路认出来（缺 'OK via cron'）"
+# 周期必须来自 crontab 里那条日程并标出来源，不能拿一个猜的阈值糊过去
+grep -qE '\[scheduler\]   便宜复核周期 60s\(src=crontab:调度字段\(1m\)\)' "$WORK/st_cron_ok" \
+    || die "cron 模式下没有从 crontab 字段推出周期/没有标 src，见 st_cron_ok"
+# 只有「块」而没有轮次也不算在跑：把最后一轮的时间戳改成很久以前
+printf '2000-01-01 00:00:00 select-github-ip end (pid 1, mode: revalidate, passes: 1, escalated: no, total wall 1s, exit 0)\n' >>"$GITHUB_ROAD_LOG"
+sh "$HERE/status.sh" >"$WORK/st_cron_stale" 2>&1 && die "cron 装着但日志里只有 2000 年的轮次时应该非 0"
+grep -qF 'crontab 装着但没在跑' "$WORK/st_cron_stale" || die "cron 不干活时没有说清是「装着但没在跑」"
+# 块指向别的安装目录 -> 不能替本安装作保（本机 2026-12-03 就有两份安装并存）
+cat >"$CRON_DB" <<EOC
+# >>> github-road-linux >>>
+*/5 * * * * /bin/bash '/somewhere/else/github-road-linux/files/select-github-ip.sh' --revalidate >/dev/null 2>&1
+# <<< github-road-linux <<<
+EOC
+sh "$HERE/status.sh" >"$WORK/st_cron_other" 2>&1 && die "crontab 块指向别的目录时应该非 0"
+grep -qF '不是本目录' "$WORK/st_cron_other" || die "块指向别的目录时没有指出这一点"
+refresh_pin
+cp "$WORK/cron.with-block" "$CRON_DB"
+pass "status.sh: cron 两档被认成调度器（块/指向/轮次三条判据各一条）"
 
 # pin 比 2×interval 还旧 -> 非 0
 sh "$HERE/ensure-running.sh" >/dev/null 2>&1 || die "重启 daemon 失败"
